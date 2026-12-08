@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 
+use crate::gtfs::Network;
 use crate::timetable::{Pattern, StopTime, TripIndex};
 
 const PASS_MARGIN_METERS: f64 = 30.0;
@@ -12,6 +13,7 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct State {
+    pub network: Arc<Network>,
     pub vehicle_trips: HashMap<String, TripIndex>,
     pub trips: HashMap<TripIndex, TrackedTrip>,
 }

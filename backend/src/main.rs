@@ -5,7 +5,8 @@ mod tracker;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::path::Path as FilePath;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::Path;
@@ -13,7 +14,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::sse::{self, Sse};
 use axum::{Json, Router, routing::get};
-use chrono::Utc;
+use chrono::{Days, NaiveTime, TimeZone, Utc};
 use chrono_tz::Europe::Helsinki;
 use gtfs::{City, Located, Network, Trip};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
@@ -22,13 +23,24 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::{Stream, StreamExt};
-use tracker::{Observation, SharedState};
+use tower_http::services::{ServeDir, ServeFile};
+use tracker::{Observation, SharedState, State};
 use wtransport::endpoint::IncomingSession;
+use wtransport::endpoint::endpoint_side::Server;
 use wtransport::tls::Sha256DigestFmt;
 use wtransport::{Endpoint, Identity, ServerConfig};
 
 const WEBTRANSPORT_PORT: u16 = 4433;
-const HTTP_ADDRESS: &str = "127.0.0.1:8000";
+const DEFAULT_PORT: u16 = 8000;
+const HSL_GTFS: (&str, &str) = (
+    "gtfs/hsl.zip",
+    "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip",
+);
+const OULU_GTFS: (&str, &str) = (
+    "gtfs/oulu.zip",
+    "https://tvv.fra1.digitaloceanspaces.com/229.zip",
+);
+const RELOAD_TIME: NaiveTime = NaiveTime::from_hms_opt(4, 0, 0).unwrap();
 const MAX_DATAGRAM_BYTES: usize = 1000;
 const BATCH_INTERVAL: Duration = Duration::from_millis(100);
 const QUEUED_BATCHES: usize = 16;
@@ -233,7 +245,6 @@ async fn follow_feed(
     host: &str,
     topic: &str,
     parse: fn(&str, &[u8]) -> Option<Vehicle>,
-    network: Arc<Network>,
     vehicles: mpsc::UnboundedSender<Vehicle>,
     state: SharedState,
 ) {
@@ -263,6 +274,7 @@ async fn follow_feed(
                 if !is_valid_position {
                     continue;
                 }
+                let network = state.lock().unwrap().network.clone();
                 let trip = vehicle
                     .trip_key
                     .as_deref()
@@ -286,6 +298,9 @@ async fn follow_feed(
                 }
                 {
                     let mut state = state.lock().unwrap();
+                    if !Arc::ptr_eq(&state.network, &network) {
+                        continue;
+                    }
                     match trip {
                         Some(trip) => {
                             state.vehicle_trips.insert(vehicle.id.clone(), trip);
@@ -393,42 +408,110 @@ fn push_changes(
     Sse::new(changes)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn download(client: &reqwest::Client, (path, url): (&str, &str)) -> anyhow::Result<()> {
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let temporary = format!("{path}.tmp");
+    tokio::fs::create_dir_all("gtfs").await?;
+    tokio::fs::write(&temporary, bytes).await?;
+    tokio::fs::rename(&temporary, path).await?;
+    Ok(())
+}
+
+fn load_network() -> anyhow::Result<Network> {
     let started_at = Instant::now();
-    let network = tokio::task::spawn_blocking(|| -> anyhow::Result<Network> {
-        let mut network = Network::default();
-        network.load(City::Hsl, "gtfs/hsl.zip", |trip: &Trip| {
-            let start = trip.trip_id.rsplit('_').next()?;
-            Some(format!(
-                "hsl:start:{}:{}:{start}",
-                trip.route_id, trip.direction_id?
-            ))
-        })?;
-        network.load(City::Oulu, "gtfs/oulu.zip", |trip: &Trip| {
-            Some(format!("oulu:trip:{}", trip.trip_id))
-        })?;
-        let today = Utc::now().with_timezone(&Helsinki).date_naive();
-        let timetable_started_at = Instant::now();
-        network
-            .timetable
-            .load(City::Hsl, "gtfs/hsl.zip", today, &network.shapes)?;
-        network
-            .timetable
-            .load(City::Oulu, "gtfs/oulu.zip", today, &network.shapes)?;
-        eprintln!("loaded timetable in {:?}", timetable_started_at.elapsed());
-        Ok(network)
-    })
-    .await??;
+    let mut network = Network::default();
+    network.load(City::Hsl, HSL_GTFS.0, |trip: &Trip| {
+        let start = trip.trip_id.rsplit('_').next()?;
+        Some(format!(
+            "hsl:start:{}:{}:{start}",
+            trip.route_id, trip.direction_id?
+        ))
+    })?;
+    network.load(City::Oulu, OULU_GTFS.0, |trip: &Trip| {
+        Some(format!("oulu:trip:{}", trip.trip_id))
+    })?;
+    let today = Utc::now().with_timezone(&Helsinki).date_naive();
+    network
+        .timetable
+        .load(City::Hsl, HSL_GTFS.0, today, &network.shapes)?;
+    network
+        .timetable
+        .load(City::Oulu, OULU_GTFS.0, today, &network.shapes)?;
     eprintln!(
-        "loaded {} shapes in {:?}",
+        "loaded {} shapes and timetable in {:?}",
         network.shapes.len(),
         started_at.elapsed()
     );
-    let stops = serde_json::to_string(&network.stops)?;
-    let network = Arc::new(network);
+    Ok(network)
+}
 
-    let state: SharedState = Arc::default();
+fn webtransport_config() -> anyhow::Result<(ServerConfig, String)> {
+    let identity = Identity::self_signed(["localhost", "127.0.0.1", "::1"])?;
+    let certificate_hash = identity.certificate_chain().as_slice()[0]
+        .hash()
+        .fmt(Sha256DigestFmt::BytesArray);
+    let config = ServerConfig::builder()
+        .with_bind_default(WEBTRANSPORT_PORT)
+        .with_identity(identity)
+        .keep_alive_interval(Some(Duration::from_secs(3)))
+        .build();
+    Ok((config, certificate_hash))
+}
+
+fn until_reload() -> Duration {
+    let now = Utc::now().with_timezone(&Helsinki);
+    let mut next = now.date_naive().and_time(RELOAD_TIME);
+    if next <= now.naive_local() {
+        next = next + Days::new(1);
+    }
+    Helsinki
+        .from_local_datetime(&next)
+        .earliest()
+        .and_then(|next| (next - now).to_std().ok())
+        .unwrap_or(Duration::from_secs(60 * 60))
+}
+
+async fn reload(
+    client: &reqwest::Client,
+    state: &SharedState,
+    endpoint: &Endpoint<Server>,
+    certificate_hash: &Mutex<String>,
+) -> anyhow::Result<()> {
+    let (config, hash) = webtransport_config()?;
+    endpoint.reload_config(config, false)?;
+    *certificate_hash.lock().unwrap() = hash;
+
+    download(client, HSL_GTFS).await?;
+    download(client, OULU_GTFS).await?;
+    let network = tokio::task::spawn_blocking(load_network).await??;
+    *state.lock().unwrap() = State {
+        network: Arc::new(network),
+        ..State::default()
+    };
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let client = reqwest::Client::new();
+    for gtfs in [HSL_GTFS, OULU_GTFS] {
+        if !FilePath::new(gtfs.0).exists() {
+            eprintln!("downloading {}", gtfs.1);
+            download(&client, gtfs).await?;
+        }
+    }
+    let network = tokio::task::spawn_blocking(load_network).await??;
+
+    let state: SharedState = Arc::new(Mutex::new(State {
+        network: Arc::new(network),
+        ..State::default()
+    }));
     let (vehicle_sender, vehicle_receiver) = mpsc::unbounded_channel();
     let (sender, _) = broadcast::channel(QUEUED_BATCHES);
 
@@ -437,7 +520,6 @@ async fn main() -> anyhow::Result<()> {
         "mqtt.hsl.fi",
         "/hfp/v2/journey/ongoing/vp/#",
         parse_hsl,
-        network.clone(),
         vehicle_sender.clone(),
         state.clone(),
     ));
@@ -446,35 +528,35 @@ async fn main() -> anyhow::Result<()> {
         "mqtt.digitransit.fi",
         "/gtfsrt/vp/OULU/#",
         parse_oulu,
-        network.clone(),
         vehicle_sender.clone(),
         state.clone(),
     ));
-    tokio::spawn(realtime::follow_trip_updates(
-        network.clone(),
-        state.clone(),
-    ));
+    tokio::spawn(realtime::follow_trip_updates(state.clone()));
     tokio::spawn(tracker::forget_finished(state.clone()));
     tokio::spawn(send_batches(vehicle_receiver, sender.clone()));
-    let departures_network = network.clone();
-    let departures_state = state.clone();
-    let trip_network = network.clone();
-    let trip_state = state.clone();
-    let trips_network = network.clone();
-    let trips_state = state;
 
-    let identity = Identity::self_signed(["localhost", "127.0.0.1", "::1"])?;
-    let certificate_hash = identity.certificate_chain().as_slice()[0]
-        .hash()
-        .fmt(Sha256DigestFmt::BytesArray);
+    let (config, certificate_hash) = webtransport_config()?;
+    let certificate_hash = Arc::new(Mutex::new(certificate_hash));
+    let endpoint = Arc::new(Endpoint::server(config)?);
 
-    let config = ServerConfig::builder()
-        .with_bind_default(WEBTRANSPORT_PORT)
-        .with_identity(identity)
-        .keep_alive_interval(Some(Duration::from_secs(3)))
-        .build();
-    let endpoint = Endpoint::server(config)?;
-
+    let reload_state = state.clone();
+    let reload_endpoint = endpoint.clone();
+    let reload_certificate_hash = certificate_hash.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(until_reload()).await;
+            if let Err(error) = reload(
+                &client,
+                &reload_state,
+                &reload_endpoint,
+                &reload_certificate_hash,
+            )
+            .await
+            {
+                eprintln!("reload: {error}");
+            }
+        }
+    });
     tokio::spawn(async move {
         loop {
             let incoming = endpoint.accept().await;
@@ -487,23 +569,36 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = Router::new()
+    let stops_state = state.clone();
+    let departures_state = state.clone();
+    let trip_state = state.clone();
+    let trips_state = state.clone();
+    let shapes_state = state;
+
+    let mut app = Router::new()
         .route(
             "/api/cert-hash",
-            get(|| async move { ([("content-type", "application/json")], certificate_hash) }),
+            get(move || async move {
+                let certificate_hash = certificate_hash.lock().unwrap().clone();
+                ([("content-type", "application/json")], certificate_hash)
+            }),
         )
         .route(
             "/api/stops",
-            get(|| async move { ([("content-type", "application/json")], stops) }),
+            get(move || async move {
+                let network = stops_state.lock().unwrap().network.clone();
+                Json(&network.stops).into_response()
+            }),
         )
         .route(
             "/api/stops/{id}/departures",
             get(move |Path(id): Path<String>| async move {
                 push_changes(move || {
-                    let departures = departures_network.timetable.departures(
+                    let state = departures_state.lock().unwrap();
+                    let departures = state.network.timetable.departures(
                         &id,
                         Utc::now().timestamp(),
-                        &departures_state.lock().unwrap().trips,
+                        &state.trips,
                     );
                     serde_json::to_string(&departures).unwrap()
                 })
@@ -515,7 +610,7 @@ async fn main() -> anyhow::Result<()> {
                 push_changes(move || {
                     let state = trip_state.lock().unwrap();
                     let view = state.vehicle_trips.get(&id).map(|trip| {
-                        trip_network.timetable.trip(
+                        state.network.timetable.trip(
                             *trip,
                             state.trips.get(trip),
                             Some(id.clone()),
@@ -529,16 +624,15 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/trips/{id}",
             get(move |Path(id): Path<String>| async move {
-                let trip = trips_network.timetable.trip_index(&id);
                 push_changes(move || {
                     let state = trips_state.lock().unwrap();
-                    let view = trip.map(|trip| {
+                    let view = state.network.timetable.trip_index(&id).map(|trip| {
                         let vehicle = state
                             .vehicle_trips
                             .iter()
                             .find(|(_, vehicle_trip)| **vehicle_trip == trip)
                             .map(|(vehicle, _)| vehicle.clone());
-                        trips_network.timetable.trip(
+                        state.network.timetable.trip(
                             trip,
                             state.trips.get(&trip),
                             vehicle,
@@ -552,14 +646,24 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/shapes/{key}",
             get(move |Path(key): Path<String>| async move {
+                let network = shapes_state.lock().unwrap().network.clone();
                 match network.shapes.get(&key) {
                     Some(shape) => Json(shape).into_response(),
                     None => StatusCode::NOT_FOUND.into_response(),
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind(HTTP_ADDRESS).await?;
-    eprintln!("http on {HTTP_ADDRESS}, webtransport on udp {WEBTRANSPORT_PORT}");
+    if let Ok(frontend) = std::env::var("FRONTEND_DIR") {
+        let index = FilePath::new(&frontend).join("index.html");
+        app = app.fallback_service(ServeDir::new(&frontend).fallback(ServeFile::new(index)));
+    }
+
+    let port = match std::env::var("PORT") {
+        Ok(port) => port.parse()?,
+        Err(_) => DEFAULT_PORT,
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    eprintln!("http on 127.0.0.1:{port}, webtransport on udp {WEBTRANSPORT_PORT}");
     axum::serve(listener, app).await?;
 
     Ok(())

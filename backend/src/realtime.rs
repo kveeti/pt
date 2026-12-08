@@ -77,7 +77,7 @@ struct StopTimeEvent {
     time: Option<i64>,
 }
 
-pub async fn follow_trip_updates(network: Arc<Network>, state: SharedState) {
+pub async fn follow_trip_updates(state: SharedState) {
     let client = reqwest::Client::new();
     let mut interval = tokio::time::interval(POLL_INTERVAL);
 
@@ -91,12 +91,16 @@ pub async fn follow_trip_updates(network: Arc<Network>, state: SharedState) {
             }
         };
         let now = Utc::now().timestamp();
+        let network = state.lock().unwrap().network.clone();
         let updates: Vec<(TripIndex, bool, Vec<Option<Prediction>>)> = feed
             .entity
             .into_iter()
             .filter_map(|entity| match_trip(&network, entity.trip_update?, now))
             .collect();
         let mut state = state.lock().unwrap();
+        if !Arc::ptr_eq(&state.network, &network) {
+            continue;
+        }
         for (trip, is_canceled, predictions) in updates {
             let tracked = state.trips.entry(trip).or_default();
             tracked.is_canceled = is_canceled;
