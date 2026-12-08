@@ -2,7 +2,7 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       systems = [
         "x86_64-linux"
@@ -13,6 +13,59 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      packages = forAllSystems (
+        pkgs:
+        let
+          frontend = pkgs.stdenv.mkDerivation (finalAttrs: {
+            pname = "publictransit-frontend";
+            version = "0.0.1";
+            src = ./frontend;
+
+            pnpmDeps = pkgs.fetchPnpmDeps {
+              inherit (finalAttrs) pname version src;
+              fetcherVersion = 5;
+              hash = "sha256-lPdNkiD4gGP3IPdoGx/NbWM8UVrTwlXtp4TmdfgJA7o=";
+            };
+
+            nativeBuildInputs = [
+              pkgs.nodejs_24
+              pkgs.pnpm
+              pkgs.pnpmConfigHook
+            ];
+
+            buildPhase = ''
+              runHook preBuild
+              pnpm build
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              cp -r dist $out
+              runHook postInstall
+            '';
+          });
+
+          backend = pkgs.rustPlatform.buildRustPackage {
+            pname = "publictransit-backend";
+            version = "0.0.1";
+            src = ./backend;
+            cargoLock.lockFile = ./backend/Cargo.lock;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc ];
+          };
+        in
+        {
+          inherit frontend backend;
+
+          default = pkgs.runCommand "publictransit" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+            mkdir -p $out/bin
+            makeWrapper ${backend}/bin/backend $out/bin/publictransit \
+              --set FRONTEND_DIR ${frontend}
+          '';
+        }
+      );
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
@@ -31,5 +84,9 @@
           ];
         };
       });
+
+      nixosModules.default =
+        { pkgs, ... }@args:
+        import ./module.nix { package = self.packages.${pkgs.stdenv.hostPlatform.system}.default; } args;
     };
 }
