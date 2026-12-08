@@ -38,6 +38,8 @@ const tripUrl = (route: AppRoute) =>
 const toggle = <A>(items: ReadonlyArray<A>, item: A): Array<A> =>
   items.includes(item) ? items.filter((other) => other !== item) : [...items, item]
 
+const hasPanel = (route: AppRoute) => route._tag === "Stop" || route._tag === "Vehicle" || route._tag === "Trip"
+
 export const AppNoDeps = Html.component({
   name: "App",
   props: Schema.Struct({ route: AppRoute }),
@@ -77,10 +79,18 @@ export const AppNoDeps = Html.component({
   update: {
     ClickedCity: ($, { city }) => $.evolve({ cities: (cities) => toggle(cities, city) }),
     ClickedMode: ($, { mode }) => $.evolve({ modes: (modes) => toggle(modes, mode) }),
-    ChangedRoute: ($, { route }) =>
-      AppRoute.print(route) === AppRoute.print($.model.route) ? $.model : $.evolve({ route, isFocusing: true }),
-    TappedMap: ($, { route }) =>
-      $.evolve({ route, isFocusing: false, isFiltersOpen: false }).run(Router.push(AppRoute, route).pipe(Command.asNoop)),
+    ChangedRoute: ($, { route }) => {
+      if (AppRoute.print(route) === AppRoute.print($.model.route)) {
+        return $.model
+      }
+      const step = $.evolve({ route, isFocusing: true })
+      return hasPanel($.model.route) && !hasPanel(route) ? step.viewTransition() : step
+    },
+    TappedMap: ($, { route }) => {
+      const step = $.evolve({ route, isFocusing: false, isFiltersOpen: false })
+        .run(Router.push(AppRoute, route).pipe(Command.asNoop))
+      return hasPanel($.model.route) && !hasPanel(route) ? step.viewTransition() : step
+    },
     ChangedVehicle: ($, { vehicle }) => $.evolve({ vehicle }),
     ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen })
   },
@@ -172,7 +182,7 @@ export const AppNoDeps = Html.component({
           )
         )
       ),
-      (route._tag === "Stop" || route._tag === "Vehicle" || route._tag === "Trip") && SelectionPanel(h, {
+      hasPanel(route) && SelectionPanel(h, {
         route,
         tripUrl: currentTripUrl,
         departures: h.queries.departures,
