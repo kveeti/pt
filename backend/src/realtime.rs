@@ -1,11 +1,12 @@
-use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
+use tokio::sync::mpsc;
 
 use crate::gtfs::Network;
+use crate::live::Input;
 use crate::timetable::TripIndex;
-use crate::tracker::{Prediction, SharedState};
+use crate::tracker::Prediction;
 
 const TRIP_UPDATES_URL: &str = "https://realtime.hsl.fi/realtime/trip-updates/v2/hsl";
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -38,7 +39,7 @@ struct FeedEntity {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-struct TripUpdate {
+pub struct TripUpdate {
     #[prost(message, optional, tag = "1")]
     trip: Option<TripDescriptor>,
     #[prost(message, repeated, tag = "2")]
@@ -77,35 +78,22 @@ struct StopTimeEvent {
     time: Option<i64>,
 }
 
-pub async fn follow_trip_updates(state: SharedState) {
+pub async fn follow_trip_updates(inputs: mpsc::UnboundedSender<Input>) {
     let client = reqwest::Client::new();
     let mut interval = tokio::time::interval(POLL_INTERVAL);
 
     loop {
         interval.tick().await;
-        let feed = match fetch(&client).await {
-            Ok(feed) => feed,
-            Err(error) => {
-                eprintln!("trip updates: {error}");
-                continue;
+        match fetch(&client).await {
+            Ok(feed) => {
+                let updates = feed
+                    .entity
+                    .into_iter()
+                    .filter_map(|entity| entity.trip_update)
+                    .collect();
+                let _ = inputs.send(Input::TripUpdates(updates));
             }
-        };
-        let now = Utc::now().timestamp();
-        let network = state.lock().unwrap().network.clone();
-        let updates: Vec<(TripIndex, bool, Vec<Option<Prediction>>)> = feed
-            .entity
-            .into_iter()
-            .filter_map(|entity| match_trip(&network, entity.trip_update?, now))
-            .collect();
-        let mut state = state.lock().unwrap();
-        if !Arc::ptr_eq(&state.network, &network) {
-            continue;
-        }
-        for (trip, is_canceled, predictions) in updates {
-            let tracked = state.trips.entry(trip).or_default();
-            tracked.is_canceled = is_canceled;
-            tracked.predictions = predictions;
-            tracked.updated_at = tracked.updated_at.max(now);
+            Err(error) => eprintln!("trip updates: {error}"),
         }
     }
 }
@@ -121,7 +109,7 @@ async fn fetch(client: &reqwest::Client) -> anyhow::Result<FeedMessage> {
     Ok(<FeedMessage as prost::Message>::decode(bytes)?)
 }
 
-fn match_trip(
+pub fn match_trip(
     network: &Network,
     update: TripUpdate,
     now: i64,

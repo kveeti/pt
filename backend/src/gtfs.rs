@@ -1,10 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 
 use anyhow::Context;
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+use crate::prepared::Prepared;
+use crate::tiles::{self, Tiles};
 use crate::timetable::Timetable;
 
 const METERS_PER_DEGREE: f64 = 111_320.0;
@@ -13,6 +16,7 @@ const STICKY_METERS: f64 = 20.0;
 const JUMP_COST: f64 = 0.1;
 const WINDOW_BEHIND_METERS: f64 = 200.0;
 const WINDOW_AHEAD_METERS: f64 = 2000.0;
+const PLACE_RADIUS_METERS: f64 = 150.0;
 pub const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Clone, Copy, Serialize)]
@@ -20,6 +24,37 @@ pub const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 pub enum City {
     Hsl,
     Oulu,
+}
+
+impl City {
+    pub const ALL: [City; 2] = [City::Hsl, City::Oulu];
+
+    pub fn gtfs_path(self) -> &'static str {
+        match self {
+            City::Hsl => "gtfs/hsl.zip",
+            City::Oulu => "gtfs/oulu.zip",
+        }
+    }
+
+    pub fn gtfs_url(self) -> &'static str {
+        match self {
+            City::Hsl => "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip",
+            City::Oulu => "https://tvv.fra1.digitaloceanspaces.com/229.zip",
+        }
+    }
+
+    fn exact_key(self, trip: &Trip) -> Option<String> {
+        match self {
+            City::Hsl => {
+                let start = trip.trip_id.rsplit('_').next()?;
+                Some(format!(
+                    "hsl:start:{}:{}:{start}",
+                    trip.route_id, trip.direction_id?
+                ))
+            }
+            City::Oulu => Some(format!("oulu:trip:{}", trip.trip_id)),
+        }
+    }
 }
 
 impl fmt::Display for City {
@@ -31,7 +66,6 @@ impl fmt::Display for City {
     }
 }
 
-#[derive(Serialize)]
 pub struct Shape {
     coordinates: Vec<[f64; 2]>,
     distances: Vec<f64>,
@@ -39,11 +73,26 @@ pub struct Shape {
 
 #[derive(Serialize)]
 pub struct Stop {
-    id: String,
+    pub id: String,
+    pub name: String,
+    pub code: String,
+    pub lon: f64,
+    pub lat: f64,
+    pub place: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip)]
+    pub parent: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Place {
+    pub id: String,
     name: String,
-    code: String,
     lon: f64,
     lat: f64,
+    is_hub: bool,
 }
 
 #[derive(Clone)]
@@ -54,18 +103,23 @@ pub struct Located {
 
 #[derive(Default)]
 pub struct Network {
-    pub shapes: HashMap<String, Shape>,
-    pub stops: Vec<Stop>,
     pub timetable: Timetable,
+    pub tiles: Tiles,
+    pub prepared_shapes: HashMap<String, Prepared>,
+    pub fresh_until: i64,
+    shapes: HashMap<String, Shape>,
     candidates: HashMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
 pub struct Trip {
     pub route_id: String,
+    pub service_id: String,
     pub trip_id: String,
+    #[serde(default)]
+    pub trip_headsign: String,
     pub direction_id: Option<u8>,
-    shape_id: Option<String>,
+    pub shape_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,17 +128,6 @@ struct ShapePoint {
     shape_pt_lat: f64,
     shape_pt_lon: f64,
     shape_pt_sequence: u32,
-}
-
-#[derive(Deserialize)]
-struct StopRow {
-    stop_id: String,
-    stop_lat: Option<f64>,
-    stop_lon: Option<f64>,
-    #[serde(default)]
-    stop_name: String,
-    #[serde(default)]
-    stop_code: String,
 }
 
 impl Shape {
@@ -109,6 +152,17 @@ impl Shape {
             coordinates,
             distances,
         }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(4 + self.distances.len() * 12);
+        bytes.extend((self.distances.len() as u32).to_le_bytes());
+        for ([lon, lat], distance) in self.coordinates.iter().zip(&self.distances) {
+            bytes.extend(((lon * 1e6).round() as i32).to_le_bytes());
+            bytes.extend(((lat * 1e6).round() as i32).to_le_bytes());
+            bytes.extend((*distance as f32).to_le_bytes());
+        }
+        bytes
     }
 
     fn closest(&self, index: usize, lon: f64, lat: f64) -> (f64, f64) {
@@ -174,16 +228,21 @@ impl Shape {
         window: Option<(f64, f64)>,
         around: Option<f64>,
     ) -> Option<(f64, f64)> {
+        let segments = self.coordinates.len().saturating_sub(1);
+        let (first, last) = match window {
+            Some((start, end)) => (
+                self.distances
+                    .partition_point(|distance| *distance < start)
+                    .saturating_sub(1),
+                self.distances
+                    .partition_point(|distance| *distance <= end)
+                    .min(segments),
+            ),
+            None => (0, segments),
+        };
         let mut best: Option<(f64, f64, f64)> = None;
 
-        for index in 0..self.coordinates.len().saturating_sub(1) {
-            let (from_distance, to_distance) = (self.distances[index], self.distances[index + 1]);
-            let is_outside_window =
-                window.is_some_and(|(start, end)| to_distance < start || from_distance > end);
-            if is_outside_window {
-                continue;
-            }
-
+        for index in first..last {
             let (offset, distance) = self.closest(index, lon, lat);
             let score = offset + around.map_or(0.0, |around| (distance - around).abs() * JUMP_COST);
 
@@ -197,33 +256,26 @@ impl Shape {
 }
 
 impl Network {
-    pub fn load(
-        &mut self,
-        city: City,
-        path: &str,
-        exact_key: fn(&Trip) -> Option<String>,
-    ) -> anyhow::Result<()> {
+    pub fn new(today: NaiveDate, fresh_until: i64) -> anyhow::Result<Network> {
+        let mut network = Network::default();
+        for city in City::ALL {
+            network.load(city, today)?;
+        }
+        let places = network.group_places();
+        network.tiles = tiles::build(&network.timetable.stops, &places);
+        network.prepared_shapes = network
+            .shapes
+            .iter()
+            .map(|(key, shape)| (key.clone(), Prepared::binary(shape.bytes())))
+            .collect();
+        network.fresh_until = fresh_until;
+        Ok(network)
+    }
+
+    fn load(&mut self, city: City, today: NaiveDate) -> anyhow::Result<()> {
+        let path = city.gtfs_path();
         let file = File::open(path).with_context(|| format!("{path} missing, run make gtfs"))?;
         let mut archive = zip::ZipArchive::new(file)?;
-        let mut representative_trips: HashMap<String, String> = HashMap::new();
-
-        for trip in csv::Reader::from_reader(archive.by_name("trips.txt")?).deserialize::<Trip>() {
-            let trip = trip?;
-            let (Some(shape_id), Some(direction_id)) = (&trip.shape_id, trip.direction_id) else {
-                continue;
-            };
-            let shape = format!("{city}:{shape_id}");
-            representative_trips
-                .entry(shape.clone())
-                .or_insert_with(|| trip.trip_id.clone());
-            let route_key = format!("{city}:route:{}:{direction_id}", trip.route_id);
-            for key in exact_key(&trip).into_iter().chain([route_key]) {
-                let shapes = self.candidates.entry(key).or_default();
-                if !shapes.contains(&shape) {
-                    shapes.push(shape.clone());
-                }
-            }
-        }
 
         let mut points: HashMap<String, Vec<ShapePoint>> = HashMap::new();
         for point in
@@ -235,30 +287,93 @@ impl Network {
                 .or_default()
                 .push(point);
         }
-
-        let stop_lists = read_stop_lists(&mut archive, path, &representative_trips)?;
-        let served: HashSet<&String> = stop_lists.values().flatten().collect();
-        for stop in csv::Reader::from_reader(archive.by_name("stops.txt")?).deserialize::<StopRow>()
-        {
-            let stop = stop?;
-            if let (Some(lat), Some(lon)) = (stop.stop_lat, stop.stop_lon)
-                && served.contains(&stop.stop_id)
-            {
-                self.stops.push(Stop {
-                    id: format!("{city}:{}", stop.stop_id),
-                    name: stop.stop_name,
-                    code: stop.stop_code,
-                    lon,
-                    lat,
-                });
-            }
-        }
-
         for (key, points) in points {
             self.shapes.insert(key, Shape::new(points));
         }
 
-        Ok(())
+        let candidates = &mut self.candidates;
+        self.timetable
+            .load(city, &mut archive, path, today, &self.shapes, |trip| {
+                let (Some(shape_id), Some(direction_id)) = (&trip.shape_id, trip.direction_id)
+                else {
+                    return;
+                };
+                let shape = format!("{city}:{shape_id}");
+                let route_key = format!("{city}:route:{}:{direction_id}", trip.route_id);
+                for key in city.exact_key(trip).into_iter().chain([route_key]) {
+                    let shapes = candidates.entry(key).or_default();
+                    if !shapes.contains(&shape) {
+                        shapes.push(shape.clone());
+                    }
+                }
+            })
+    }
+
+    fn group_places(&mut self) -> Vec<Place> {
+        let stops = &mut self.timetable.stops;
+        let mut hubs: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut clusters: HashMap<String, Vec<Vec<usize>>> = HashMap::new();
+        for (index, stop) in stops.iter().enumerate() {
+            if let Some(parent) = &stop.parent {
+                hubs.entry(parent.clone()).or_default().push(index);
+                continue;
+            }
+            let city = stop.id.split(':').next().unwrap_or_default();
+            let name_key = format!("{city} {}", split_side(&stop.name).0);
+            let name_clusters = clusters.entry(name_key).or_default();
+            let cluster = name_clusters.iter_mut().find(|members| {
+                members
+                    .iter()
+                    .any(|&member| meters_between(&stops[member], stop) < PLACE_RADIUS_METERS)
+            });
+            match cluster {
+                Some(members) => members.push(index),
+                None => name_clusters.push(vec![index]),
+            }
+        }
+
+        let groups = hubs
+            .into_iter()
+            .map(|(parent, members)| (Some(parent), members))
+            .chain(
+                clusters
+                    .into_values()
+                    .flatten()
+                    .map(|members| (None, members)),
+            );
+        let mut places = Vec::new();
+        for (parent, members) in groups {
+            let mut name_counts: Vec<(&str, usize)> = Vec::new();
+            for &member in &members {
+                let name = stops[member].name.as_str();
+                match name_counts.iter_mut().find(|(counted, _)| *counted == name) {
+                    Some((_, count)) => *count += 1,
+                    None => name_counts.push((name, 1)),
+                }
+            }
+            let mut most_common = name_counts[0];
+            for counted in name_counts {
+                if counted.1 > most_common.1 {
+                    most_common = counted;
+                }
+            }
+            let count = members.len() as f64;
+            places.push(Place {
+                id: parent
+                    .clone()
+                    .unwrap_or_else(|| stops[members[0]].id.clone()),
+                name: split_side(most_common.0).0.to_string(),
+                lon: members.iter().map(|&member| stops[member].lon).sum::<f64>() / count,
+                lat: members.iter().map(|&member| stops[member].lat).sum::<f64>() / count,
+                is_hub: parent.is_some(),
+            });
+            let id = &places.last().unwrap().id;
+            for &member in &members {
+                stops[member].place = id.clone();
+            }
+        }
+        places.sort_by(|a, b| a.id.cmp(&b.id));
+        places
     }
 
     pub fn locate(
@@ -320,65 +435,13 @@ impl Network {
     }
 }
 
-fn read_stop_lists(
-    archive: &mut zip::ZipArchive<File>,
-    path: &str,
-    representative_trips: &HashMap<String, String>,
-) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    let cache_path = path.replace(".zip", ".stops.json");
-    let is_cache_fresh = match (fs::metadata(&cache_path), fs::metadata(path)) {
-        (Ok(cache), Ok(zip)) => cache.modified()? >= zip.modified()?,
-        _ => false,
-    };
-    if is_cache_fresh {
-        return Ok(serde_json::from_slice(&fs::read(&cache_path)?)?);
+pub fn split_side(name: &str) -> (&str, Option<&str>) {
+    match name.rsplit_once(' ') {
+        Some((base, side @ ("E" | "P"))) => (base, Some(side)),
+        _ => (name, None),
     }
+}
 
-    let shapes_by_trip: HashMap<&str, &str> = representative_trips
-        .iter()
-        .map(|(shape, trip)| (trip.as_str(), shape.as_str()))
-        .collect();
-    let mut reader = csv::Reader::from_reader(archive.by_name("stop_times.txt")?);
-    let headers = reader.byte_headers()?.clone();
-    let column = |name: &str| {
-        headers
-            .iter()
-            .position(|header| {
-                header.strip_prefix(BYTE_ORDER_MARK).unwrap_or(header) == name.as_bytes()
-            })
-            .with_context(|| format!("{path} stop_times.txt has no {name}"))
-    };
-    let (trip_column, stop_column, sequence_column) = (
-        column("trip_id")?,
-        column("stop_id")?,
-        column("stop_sequence")?,
-    );
-
-    let mut sequences: HashMap<String, Vec<(u32, String)>> = HashMap::new();
-    let mut record = csv::ByteRecord::new();
-    while reader.read_byte_record(&mut record)? {
-        let Some(shape) = std::str::from_utf8(&record[trip_column])
-            .ok()
-            .and_then(|trip| shapes_by_trip.get(trip))
-        else {
-            continue;
-        };
-        let sequence = std::str::from_utf8(&record[sequence_column])?.parse()?;
-        let stop = String::from_utf8(record[stop_column].to_vec())?;
-        sequences
-            .entry(shape.to_string())
-            .or_default()
-            .push((sequence, stop));
-    }
-
-    let stop_lists: HashMap<String, Vec<String>> = sequences
-        .into_iter()
-        .map(|(shape, mut stops)| {
-            stops.sort_by_key(|(sequence, _)| *sequence);
-            (shape, stops.into_iter().map(|(_, stop)| stop).collect())
-        })
-        .collect();
-    fs::write(&cache_path, serde_json::to_vec(&stop_lists)?)?;
-
-    Ok(stop_lists)
+fn meters_between(a: &Stop, b: &Stop) -> f64 {
+    ((a.lon - b.lon) * b.lat.to_radians().cos()).hypot(a.lat - b.lat) * METERS_PER_DEGREE
 }

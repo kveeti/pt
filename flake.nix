@@ -24,7 +24,7 @@
             pnpmDeps = pkgs.fetchPnpmDeps {
               inherit (finalAttrs) pname version src;
               fetcherVersion = 5;
-              hash = "sha256-lPdNkiD4gGP3IPdoGx/NbWM8UVrTwlXtp4TmdfgJA7o=";
+              hash = "sha256-Okp0SS2x4IHey/eCvwkVhxQ4HKPSDDWMf8XQDKbqyk0=";
             };
 
             nativeBuildInputs = [
@@ -81,6 +81,8 @@
             pkgs.curl
 
             pkgs.mosquitto
+            pkgs.caddy
+            pkgs.openssl
           ];
         };
       });

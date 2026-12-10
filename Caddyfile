@@ -1,0 +1,12 @@
+{
+	admin off
+	auto_https off
+	grace_period 1s
+}
+
+:8443 {
+	tls .cert/lan.pem .cert/lan.key
+	reverse_proxy localhost:5173 {
+		header_up Host {upstream_hostport}
+	}
+}

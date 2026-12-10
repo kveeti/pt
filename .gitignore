@@ -3,3 +3,5 @@ node_modules/
 dist/
 backend/gtfs/
 result
+.cert/
+dev-dist/

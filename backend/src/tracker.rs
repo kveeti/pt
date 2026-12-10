@@ -1,24 +1,6 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use chrono::Utc;
-
-use crate::gtfs::Network;
-use crate::timetable::{Pattern, StopTime, TripIndex};
+use crate::timetable::{Pattern, StopTime};
 
 const PASS_MARGIN_METERS: f64 = 30.0;
-const KEEP_SECONDS: i64 = 30 * 60;
-const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-
-#[derive(Default)]
-pub struct State {
-    pub network: Arc<Network>,
-    pub vehicle_trips: HashMap<String, TripIndex>,
-    pub trips: HashMap<TripIndex, TrackedTrip>,
-}
-
-pub type SharedState = Arc<Mutex<State>>;
 
 #[derive(Default)]
 pub struct TrackedTrip {
@@ -76,7 +58,7 @@ impl TrackedTrip {
                 while let Some(stop_distance) = pattern.distances.get(self.passed_count) {
                     let pass_distance = stop_distance + PASS_MARGIN_METERS;
                     let is_waiting_at_start =
-                        self.passed_count == 0 && time < stop_times[0].departure;
+                        self.passed_count == 0 && time < stop_times[0].departure();
                     if distance < pass_distance || is_waiting_at_start {
                         break;
                     }
@@ -124,69 +106,69 @@ impl TrackedTrip {
             } else {
                 1.0
             };
-            let scheduled = previous_stop.departure as f64
-                + fraction * (next_stop.arrival - previous_stop.departure) as f64;
+            let scheduled = previous_stop.departure() as f64
+                + fraction * (next_stop.arrival() - previous_stop.departure()) as f64;
             time - scheduled.round() as i64
         });
         let by_last_stop =
-            self.passed_at[previous].map(|passed_at| passed_at - previous_stop.departure);
+            self.passed_at[previous].map(|passed_at| passed_at - previous_stop.departure());
         self.estimate = by_position.or(by_last_stop).or(self.estimate);
     }
 
-    pub fn stop(&self, stop_times: &[StopTime], position: usize, now: i64) -> StopStatus {
-        let prediction = self.predictions.get(position).copied().flatten();
-        let is_skipped = prediction.is_some_and(|prediction| prediction.is_skipped);
+    pub fn stops(&self, stop_times: &[StopTime], now: i64) -> Vec<StopStatus> {
+        let next = self.passed_count;
+        let is_tracked = self.estimate.is_some();
+        let keep_ahead =
+            |time: Option<i64>| time.map(|time| if is_tracked { time.max(now) } else { time });
+        let mut delay = self
+            .estimate
+            .zip(stop_times.get(next))
+            .map(|(estimate, next_stop)| estimate.max(now - next_stop.arrival()));
+        let mut statuses = Vec::with_capacity(stop_times.len());
 
-        if position < self.passed_count {
-            let passed_at = self.passed_at.get(position).copied().flatten();
-            return StopStatus {
-                arrival: passed_at.or(prediction.and_then(|prediction| prediction.arrival)),
-                departure: passed_at.or(prediction.and_then(|prediction| prediction.departure)),
-                is_passed: true,
-                is_skipped,
-            };
-        }
+        for (position, stop_time) in stop_times.iter().enumerate() {
+            let prediction = self.predictions.get(position).copied().flatten();
+            let is_skipped = prediction.is_some_and(|prediction| prediction.is_skipped);
 
-        if let Some(prediction) = prediction {
-            let is_tracked = self.estimate.is_some();
-            let keep_ahead =
-                |time: Option<i64>| time.map(|time| if is_tracked { time.max(now) } else { time });
-            return StopStatus {
-                arrival: keep_ahead(prediction.arrival),
-                departure: keep_ahead(prediction.departure),
-                is_passed: false,
-                is_skipped,
-            };
-        }
-
-        let delay = self.estimate.and_then(|estimate| {
-            let next = self.passed_count;
-            let mut delay = estimate.max(now - stop_times.get(next)?.arrival);
-            for stop_time in &stop_times[next..position] {
-                if stop_time.is_timepoint {
-                    delay = delay.max(0);
-                }
+            if position < next {
+                let passed_at = self.passed_at.get(position).copied().flatten();
+                statuses.push(StopStatus {
+                    arrival: passed_at.or(prediction.and_then(|prediction| prediction.arrival)),
+                    departure: passed_at
+                        .or(prediction.and_then(|prediction| prediction.departure)),
+                    is_passed: true,
+                    is_skipped,
+                });
+                continue;
             }
-            Some(delay)
-        });
-        StopStatus {
-            arrival: delay.map(|delay| stop_times[position].arrival + delay),
-            departure: delay.map(|delay| stop_times[position].departure + delay),
-            is_passed: false,
-            is_skipped,
-        }
-    }
-}
 
-pub async fn forget_finished(state: SharedState) {
-    let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
-    loop {
-        interval.tick().await;
-        let cutoff = Utc::now().timestamp() - KEEP_SECONDS;
-        state
-            .lock()
-            .unwrap()
-            .trips
-            .retain(|_, trip| trip.updated_at >= cutoff);
+            let stop_delay = delay;
+            if stop_time.is_timepoint {
+                let dwell = stop_time.departure() - stop_time.arrival();
+                delay = delay.map(|delay| (delay - dwell).max(0));
+            }
+
+            statuses.push(match prediction {
+                Some(prediction) => StopStatus {
+                    arrival: keep_ahead(prediction.arrival),
+                    departure: keep_ahead(prediction.departure),
+                    is_passed: false,
+                    is_skipped,
+                },
+                None => StopStatus {
+                    arrival: stop_delay.map(|delay| stop_time.arrival() + delay),
+                    departure: stop_delay.map(|delay| {
+                        if stop_time.is_timepoint {
+                            (stop_time.arrival() + delay).max(stop_time.departure())
+                        } else {
+                            stop_time.departure() + delay
+                        }
+                    }),
+                    is_passed: false,
+                    is_skipped,
+                },
+            });
+        }
+        statuses
     }
 }

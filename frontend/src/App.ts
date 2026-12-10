@@ -1,9 +1,8 @@
-import { Command, Component, Mount, Router, UiSchema } from "@effect/ui"
+import { Command, Mount, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Schema } from "effect"
-import { AsyncResult } from "effect/reactivity"
 import { AppRoute } from "./routes.ts"
-import { GetDepartures, GetTrip, nextStopIndex, SelectionPanel } from "./SelectionPanel.ts"
+import { Area, AreaSheet, nextStopIndex, Sheet, SelectionPanel, StopPanel, TripPanel } from "./SelectionPanel.ts"
 import { City, Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
 
 const CITY_LABELS: Record<City, string> = {
@@ -25,22 +24,26 @@ const AppMessage = UiSchema.TaggedEnum({
   ChangedRoute: { route: AppRoute },
   TappedMap: { route: AppRoute },
   ChangedVehicle: { vehicle: SelectedVehicle },
-  ClickedFilters: {}
+  ChangedArea: { area: Area },
+  ChangedStopPanel: { panel: StopPanel },
+  ChangedTripPanel: { panel: TripPanel },
+  ClickedFilters: {},
+  ClickedLocate: {}
 })
 
-const tripUrl = (route: AppRoute) =>
-  route._tag === "Vehicle"
-    ? `/api/vehicles/${encodeURIComponent(route.params.id)}/trip`
+const panelOf = (route: AppRoute) =>
+  route._tag === "Stop"
+    ? { kind: "stop" as const, id: route.params.id, key: AppRoute.print(route) }
+    : route._tag === "Vehicle"
+    ? { kind: "vehicle" as const, id: route.params.id, key: AppRoute.print(route) }
     : route._tag === "Trip"
-    ? `/api/trips/${encodeURIComponent(route.params.id)}`
+    ? { kind: "trip" as const, id: route.params.id, key: AppRoute.print(route) }
     : null
 
 const toggle = <A>(items: ReadonlyArray<A>, item: A): Array<A> =>
   items.includes(item) ? items.filter((other) => other !== item) : [...items, item]
 
-const hasPanel = (route: AppRoute) => route._tag === "Stop" || route._tag === "Vehicle" || route._tag === "Trip"
-
-export const AppNoDeps = Html.component({
+export const App = Html.component({
   name: "App",
   props: Schema.Struct({ route: AppRoute }),
   model: Schema.Struct({
@@ -49,24 +52,13 @@ export const AppNoDeps = Html.component({
     route: AppRoute,
     vehicle: Schema.NullOr(SelectedVehicle),
     isFocusing: Schema.Boolean,
-    isFiltersOpen: Schema.Boolean
+    isFiltersOpen: Schema.Boolean,
+    area: Schema.NullOr(Area),
+    stopPanel: Schema.NullOr(StopPanel),
+    tripPanel: Schema.NullOr(TripPanel),
+    locateCount: Schema.Number
   }),
-  message: AppMessage,
-  queries: {
-    departures: {
-      query: GetDepartures,
-      dropPrevious: false,
-      args: ({ model }) => model.route._tag === "Stop" ? { id: model.route.params.id } : undefined
-    },
-    trip: {
-      query: GetTrip,
-      dropPrevious: false,
-      args: ({ model }) => {
-        const url = tripUrl(model.route)
-        return url === null ? undefined : { url }
-      }
-    }
-  }
+  message: AppMessage
 }).make({
   init: ($) => ({
     cities: City.literals,
@@ -74,7 +66,11 @@ export const AppNoDeps = Html.component({
     route: $.props.route,
     vehicle: null,
     isFocusing: true,
-    isFiltersOpen: false
+    isFiltersOpen: false,
+    area: null,
+    stopPanel: null,
+    tripPanel: null,
+    locateCount: 0
   }),
   update: {
     ClickedCity: ($, { city }) => $.evolve({ cities: (cities) => toggle(cities, city) }),
@@ -83,26 +79,25 @@ export const AppNoDeps = Html.component({
       if (AppRoute.print(route) === AppRoute.print($.model.route)) {
         return $.model
       }
-      const step = $.evolve({ route, isFocusing: true })
-      return hasPanel($.model.route) && !hasPanel(route) ? step.viewTransition() : step
+      return $.evolve({ route, isFocusing: true })
     },
-    TappedMap: ($, { route }) => {
-      const step = $.evolve({ route, isFocusing: false, isFiltersOpen: false })
-        .run(Router.push(AppRoute, route).pipe(Command.asNoop))
-      return hasPanel($.model.route) && !hasPanel(route) ? step.viewTransition() : step
-    },
+    TappedMap: ($, { route }) =>
+      $.evolve({ route, isFocusing: true, isFiltersOpen: false })
+        .run(Router.push(AppRoute, route).pipe(Command.asNoop)),
     ChangedVehicle: ($, { vehicle }) => $.evolve({ vehicle }),
-    ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen })
+    ChangedArea: ($, { area }) => $.evolve({ area }),
+    ChangedStopPanel: ($, { panel }) => $.evolve({ stopPanel: panel }),
+    ChangedTripPanel: ($, { panel }) => $.evolve({ tripPanel: panel }),
+    ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen }),
+    ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1 })
   },
   subscriptions: ({ model }) => [
     Router.subscription(AppRoute, model.route, (route) => AppMessage.ChangedRoute({ route }))
   ],
   view: (h, model) => {
     const { route } = model
-    const currentTripUrl = tripUrl(route)
-    const trip = AsyncResult.isSuccess(h.queries.trip) && h.queries.trip.value.key === currentTripUrl
-      ? h.queries.trip.value
-      : null
+    const panel = panelOf(route)
+    const trip = model.tripPanel !== null && model.tripPanel.key === panel?.key ? model.tripPanel : null
     const selectedId = route._tag === "Stop" || route._tag === "Vehicle"
       ? route.params.id
       : trip?.value?.vehicle ?? null
@@ -110,16 +105,29 @@ export const AppNoDeps = Html.component({
     const stopIds = trip?.value?.stops.map((stop) => stop.id) ?? []
     const nextIndex = trip === null ? -1 : nextStopIndex(trip)
     const passedCount = nextIndex === -1 ? stopIds.length : nextIndex
+    const lines = model.area?.lines ?? []
+    const departures = model.stopPanel !== null && model.stopPanel.key === panel?.key ? model.stopPanel.value?.departures ?? [] : []
+    const listedDepartures = route._tag === "Home"
+      ? lines.flatMap((line) => line.departures)
+      : route._tag === "Stop"
+      ? departures.filter((departure) => !departure.isPassed)
+      : []
+    const labeledIds = listedDepartures.flatMap((departure) => departure.vehicle === null ? [] : [departure.vehicle])
+      .concat(route._tag === "Home" ? lines.flatMap((line) => line.leaving) : [])
     return h.main(
       h.div.class("map").onMount(
         ShowVehicles({
           cities: model.cities,
           modes: model.modes,
           selectedId,
+          labeledIds,
+          isShowingArea: route._tag === "Home",
           focusId: model.isFocusing ? selectedId : null,
           tripRoute: trip?.value?.shape ? { shape: trip.value.shape, mode: trip.value.mode } : null,
           routeStopIds: stopIds.slice(passedCount),
-          passedStopIds: stopIds.slice(0, passedCount)
+          passedStopIds: stopIds.slice(0, passedCount),
+          locateCount: model.locateCount,
+          panel
         }).pipe(
           Mount.map((event) => {
             switch (event._tag) {
@@ -131,10 +139,33 @@ export const AppNoDeps = Html.component({
                 return AppMessage.TappedMap({ route: AppRoute.Home() })
               case "ChangedVehicle":
                 return AppMessage.ChangedVehicle({ vehicle: event.vehicle })
+              case "ChangedArea":
+                return AppMessage.ChangedArea({ area: event.area })
+              case "ChangedStopPanel":
+                return AppMessage.ChangedStopPanel({ panel: event.panel })
+              case "ChangedTripPanel":
+                return AppMessage.ChangedTripPanel({ panel: event.panel })
             }
           })
         )
       ),
+      h.button
+        .class(model.isFiltersOpen ? "locate is-hidden" : "locate")
+        .attrs({ type: "button", "aria-label": "Show my location" })
+        .on("click", AppMessage.ClickedLocate())
+        .children(
+          h.svg
+            .attrs({
+              viewBox: "0 0 24 24",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "2",
+              "stroke-linecap": "round",
+              "stroke-linejoin": "round",
+              "aria-hidden": "true"
+            })
+            .children(h.polygon.attr("points", "3 11 22 2 13 21 11 13 3 11"))
+        ),
       h.div.class("filters").children(
         h.div.class(model.isFiltersOpen ? "filters-sheet is-open" : "filters-sheet").children(
           h.div.class("filter-group").children(
@@ -182,15 +213,26 @@ export const AppNoDeps = Html.component({
           )
         )
       ),
-      hasPanel(route) && SelectionPanel(h, {
-        route,
-        tripUrl: currentTripUrl,
-        departures: h.queries.departures,
-        trip: h.queries.trip,
-        vehicle
-      })
+      route._tag !== "NotFound" && h.div
+        .class("sheet")
+        .onMount(Sheet({ key: AppRoute.print(route), isOpening: route._tag !== "Home" }))
+        .children(
+          h.i.class("sheet-fold"),
+          h.i.class("sheet-half"),
+          h.div.class("sheet-card").children(
+            h.div.class("sheet-content").key(AppRoute.print(route)).children(
+              route._tag === "Home"
+                ? AreaSheet(h, model.area)
+                : SelectionPanel(h, {
+                  route,
+                  key: panel?.key ?? "",
+                  departures: model.stopPanel,
+                  trip: model.tripPanel,
+                  vehicle
+                })
+            )
+          )
+        )
     )
   }
 })
-
-export const App = AppNoDeps.pipe(Component.provide([GetDepartures.layer, GetTrip.layer]))

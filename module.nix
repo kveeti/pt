@@ -13,10 +13,16 @@ in
       default = 8000;
       description = "HTTP port on 127.0.0.1";
     };
+
+    webtransportPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8433;
+      description = "Public UDP port for WebTransport";
+    };
   };
 
   config = lib.mkIf cfg.enable {
-    networking.firewall.allowedUDPPorts = [ 4433 ];
+    networking.firewall.allowedUDPPorts = [ cfg.webtransportPort ];
 
     users.groups.publictransit = { };
     users.users.publictransit = {
@@ -29,7 +35,10 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      environment.PORT = toString cfg.port;
+      environment = {
+        PORT = toString cfg.port;
+        WEBTRANSPORT_PORT = toString cfg.webtransportPort;
+      };
 
       serviceConfig = {
         ExecStart = "${package}/bin/publictransit";
