@@ -7,6 +7,7 @@ mod realtime;
 mod tiles;
 mod timetable;
 mod tracker;
+mod trains;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{Days, NaiveTime, TimeZone, Utc};
 use chrono_tz::Europe::Helsinki;
-use gtfs::{City, Network};
+use gtfs::{Network, SOURCES, Source};
 use live::Input;
+use reqwest::header::{HeaderMap, HeaderValue};
 use tokio::sync::{mpsc, watch};
 use wtransport::endpoint::IncomingSession;
 use wtransport::endpoint::endpoint_side::Server;
@@ -27,6 +29,7 @@ const DEFAULT_PORT: u16 = 8000;
 const RELOAD_TIME: NaiveTime = NaiveTime::from_hms_opt(4, 0, 0).unwrap();
 const RELOAD_MARGIN: Duration = Duration::from_secs(10 * 60);
 const RELOAD_RETRY: Duration = Duration::from_secs(10 * 60);
+pub const CLIENT_NAME: &str = if cfg!(debug_assertions) { "pt.veetik.com-dev" } else { "pt.veetik.com-prod" };
 
 async fn serve_client(
     incoming: IncomingSession,
@@ -36,15 +39,15 @@ async fn serve_client(
     live::serve(connection, inputs).await
 }
 
-async fn download(client: &reqwest::Client, city: City) -> anyhow::Result<()> {
+async fn download(client: &reqwest::Client, source: &Source) -> anyhow::Result<()> {
     let bytes = client
-        .get(city.gtfs_url())
+        .get(source.gtfs_url)
         .send()
         .await?
         .error_for_status()?
         .bytes()
         .await?;
-    let path = city.gtfs_path();
+    let path = source.gtfs_path();
     let temporary = format!("{path}.tmp");
     tokio::fs::create_dir_all("gtfs").await?;
     tokio::fs::write(&temporary, bytes).await?;
@@ -114,8 +117,10 @@ async fn reload_network(
     client: &reqwest::Client,
     network: &watch::Sender<Arc<Network>>,
 ) -> anyhow::Result<()> {
-    for city in City::ALL {
-        download(client, city).await?;
+    for source in &SOURCES {
+        if let Err(error) = download(client, source).await {
+            eprintln!("{}: {error}, keeping old timetable", source.id);
+        }
     }
     let loaded = tokio::task::spawn_blocking(load_network).await??;
     network.send_replace(Arc::new(loaded));
@@ -126,11 +131,18 @@ async fn reload_network(
 async fn main() -> anyhow::Result<()> {
     let port = env_port("PORT", DEFAULT_PORT)?;
     let webtransport_port = env_port("WEBTRANSPORT_PORT", DEFAULT_WEBTRANSPORT_PORT)?;
-    let client = reqwest::Client::new();
-    for city in City::ALL {
-        if !Path::new(city.gtfs_path()).exists() {
-            eprintln!("downloading {}", city.gtfs_url());
-            download(&client, city).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert("digitraffic-user", HeaderValue::from_static(CLIENT_NAME));
+    let client = reqwest::Client::builder()
+        .user_agent(CLIENT_NAME)
+        .default_headers(headers)
+        .build()?;
+    for source in &SOURCES {
+        if !Path::new(&source.gtfs_path()).exists() {
+            eprintln!("downloading {}", source.gtfs_url);
+            if let Err(error) = download(&client, source).await {
+                eprintln!("{}: {error}", source.id);
+            }
         }
     }
     let loaded = tokio::task::spawn_blocking(load_network).await??;
@@ -140,18 +152,48 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(feeds::follow(
         "hsl",
         "mqtt.hsl.fi",
-        "/hfp/v2/journey/ongoing/vp/#",
+        &[
+            "/hfp/v2/journey/ongoing/vp/#",
+            "/hfp/v2/journey/ongoing/ars/#",
+            "/hfp/v2/journey/ongoing/dep/#",
+            "/hfp/v2/journey/ongoing/pas/#",
+        ],
+        feeds::DEFAULT_MAX_PACKET_SIZE,
         feeds::parse_hsl,
         inputs.clone(),
     ));
     tokio::spawn(feeds::follow(
-        "oulu",
+        "digitransit",
         "mqtt.digitransit.fi",
-        "/gtfsrt/vp/OULU/#",
-        feeds::parse_oulu,
+        &["/gtfsrt/vp/#"],
+        feeds::DEFAULT_MAX_PACKET_SIZE,
+        feeds::parse_digitransit,
         inputs.clone(),
     ));
-    tokio::spawn(realtime::follow_trip_updates(inputs.clone()));
+    tokio::spawn(feeds::follow(
+        "hsl-trip-updates",
+        "pred.rt.hsl.fi",
+        &["gtfsrt/v2/fi/hsl/tu"],
+        feeds::DEFAULT_MAX_PACKET_SIZE,
+        realtime::parse_hsl_trip_updates,
+        inputs.clone(),
+    ));
+    tokio::spawn(realtime::poll(
+        "tampere",
+        "https://gtfsrt.blob.core.windows.net/tampere/tripupdate",
+        Duration::from_secs(5),
+        client.clone(),
+        inputs.clone(),
+    ));
+    tokio::spawn(trains::load_snapshot(client.clone(), inputs.clone()));
+    tokio::spawn(feeds::follow(
+        "digitraffic-trains",
+        trains::MQTT_HOST,
+        trains::MQTT_TOPICS,
+        trains::MAX_PACKET_SIZE,
+        trains::parse_mqtt,
+        inputs.clone(),
+    ));
     tokio::spawn(live::run(network.clone(), input_receiver));
 
     let (config, webtransport) = webtransport_config(webtransport_port)?;
@@ -159,6 +201,7 @@ async fn main() -> anyhow::Result<()> {
     let endpoint = Arc::new(Endpoint::server(config)?);
 
     let reload_endpoint = endpoint.clone();
+    let reload_inputs = inputs.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(until_reload()).await;
@@ -171,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("reload: {error}, retrying in {RELOAD_RETRY:?}");
                 tokio::time::sleep(RELOAD_RETRY).await;
             }
+            tokio::spawn(trains::load_snapshot(client.clone(), reload_inputs.clone()));
         }
     });
     tokio::spawn(async move {

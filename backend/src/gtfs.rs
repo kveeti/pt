@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::fmt;
 use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 use anyhow::Context;
 use chrono::NaiveDate;
@@ -8,10 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::prepared::Prepared;
 use crate::tiles::{self, Tiles};
-use crate::timetable::Timetable;
+use crate::timetable::{Mode, StopIndex, Timetable};
 
 const METERS_PER_DEGREE: f64 = 111_320.0;
-const MAX_OFFSET_METERS: f64 = 100.0;
+const MAX_OFFSET_METERS: f64 = 40.0;
+const TRAIN_MAX_OFFSET_METERS: f64 = 20.0;
 const STICKY_METERS: f64 = 20.0;
 const JUMP_COST: f64 = 0.1;
 const WINDOW_BEHIND_METERS: f64 = 200.0;
@@ -19,52 +21,141 @@ const WINDOW_AHEAD_METERS: f64 = 2000.0;
 const PLACE_RADIUS_METERS: f64 = 150.0;
 pub const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum City {
-    Hsl,
-    Oulu,
+pub fn read_csv<R: Read>(reader: R) -> csv::Reader<R> {
+    csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(reader)
 }
 
-impl City {
-    pub const ALL: [City; 2] = [City::Hsl, City::Oulu];
+pub struct Source {
+    pub id: &'static str,
+    pub gtfs_url: &'static str,
+    pub is_without_trains: bool,
+}
 
-    pub fn gtfs_path(self) -> &'static str {
-        match self {
-            City::Hsl => "gtfs/hsl.zip",
-            City::Oulu => "gtfs/oulu.zip",
-        }
-    }
-
-    pub fn gtfs_url(self) -> &'static str {
-        match self {
-            City::Hsl => "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip",
-            City::Oulu => "https://tvv.fra1.digitaloceanspaces.com/229.zip",
-        }
-    }
-
-    fn exact_key(self, trip: &Trip) -> Option<String> {
-        match self {
-            City::Hsl => {
-                let start = trip.trip_id.rsplit('_').next()?;
-                Some(format!(
-                    "hsl:start:{}:{}:{start}",
-                    trip.route_id, trip.direction_id?
-                ))
-            }
-            City::Oulu => Some(format!("oulu:trip:{}", trip.trip_id)),
-        }
+impl Source {
+    pub fn gtfs_path(&self) -> String {
+        format!("gtfs/{}.zip", self.id)
     }
 }
 
-impl fmt::Display for City {
-    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str(match self {
-            City::Hsl => "hsl",
-            City::Oulu => "oulu",
-        })
-    }
-}
+pub const SOURCES: [Source; 23] = [
+    Source {
+        id: "hsl",
+        gtfs_url: "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip",
+        is_without_trains: true,
+    },
+    Source {
+        id: "oulu",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/229.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "tampere",
+        gtfs_url: "https://ekstrat.tampere.fi/ekstrat/ptdata/tamperefeed_deprecated.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "linkki",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/209.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "lappeenranta",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/225.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "joensuu",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/207.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "kuopio",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/221.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "foli",
+        gtfs_url: "http://data.foli.fi/gtfs/gtfs.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "hameenlinna",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/203.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "lahti",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/223.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "vaasa",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/249.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "mikkeli",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/227.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "pori",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/231.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "kouvola",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/219.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "kotka",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/217.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "rovaniemi",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/237.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "salo",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/239.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "kajaani",
+        gtfs_url: "https://tvv.fra1.digitaloceanspaces.com/211.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "digitraffic",
+        gtfs_url: "https://rata.digitraffic.fi/api/v1/trains/gtfs-passenger-stops.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "harma",
+        gtfs_url: "https://harmanliikenne.bussikaista.fi/sites/harma/files/gtfs/export/latest.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "korsisaari",
+        gtfs_url: "https://minfoapi.matkahuolto.fi/gtfs/036/gtfs.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "ingvessvanback",
+        gtfs_url: "https://minfoapi.matkahuolto.fi/gtfs/177/gtfs.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "pahkakankaanliikenne",
+        gtfs_url: "https://minfoapi.matkahuolto.fi/gtfs/198/gtfs.zip",
+        is_without_trains: false,
+    },
+];
 
 pub struct Shape {
     coordinates: Vec<[f64; 2]>,
@@ -72,6 +163,7 @@ pub struct Shape {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Stop {
     pub id: String,
     pub name: String,
@@ -81,6 +173,8 @@ pub struct Stop {
     pub place: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Mode::is_bus")]
+    pub mode: Mode,
     #[serde(skip)]
     pub parent: Option<String>,
 }
@@ -93,6 +187,8 @@ pub struct Place {
     lon: f64,
     lat: f64,
     is_hub: bool,
+    #[serde(skip_serializing_if = "Mode::is_bus")]
+    mode: Mode,
 }
 
 #[derive(Clone)]
@@ -120,6 +216,13 @@ pub struct Trip {
     pub trip_headsign: String,
     pub direction_id: Option<u8>,
     pub shape_id: Option<String>,
+}
+
+impl Trip {
+    pub fn route_variant(&self) -> Option<&str> {
+        let (prefix, _) = self.trip_id.split_once('_')?;
+        (prefix != self.route_id && prefix.starts_with(&self.route_id)).then_some(prefix)
+    }
 }
 
 #[derive(Deserialize)]
@@ -258,8 +361,15 @@ impl Shape {
 impl Network {
     pub fn new(today: NaiveDate, fresh_until: i64) -> anyhow::Result<Network> {
         let mut network = Network::default();
-        for city in City::ALL {
-            network.load(city, today)?;
+        let mut national_stops: HashMap<String, Vec<StopIndex>> = HashMap::new();
+        for source in &SOURCES {
+            if !Path::new(&source.gtfs_path()).exists() {
+                eprintln!("{}: no timetable", source.id);
+                continue;
+            }
+            network
+                .load(source, today, &mut national_stops)
+                .with_context(|| format!("loading {}", source.id))?;
         }
         let places = network.group_places();
         network.tiles = tiles::build(&network.timetable.stops, &places);
@@ -272,14 +382,18 @@ impl Network {
         Ok(network)
     }
 
-    fn load(&mut self, city: City, today: NaiveDate) -> anyhow::Result<()> {
-        let path = city.gtfs_path();
-        let file = File::open(path).with_context(|| format!("{path} missing, run make gtfs"))?;
-        let mut archive = zip::ZipArchive::new(file)?;
+    fn load(
+        &mut self,
+        source: &Source,
+        today: NaiveDate,
+        national_stops: &mut HashMap<String, Vec<StopIndex>>,
+    ) -> anyhow::Result<()> {
+        let city = source.id;
+        let mut archive = zip::ZipArchive::new(File::open(source.gtfs_path())?)?;
 
         let mut points: HashMap<String, Vec<ShapePoint>> = HashMap::new();
         for point in
-            csv::Reader::from_reader(archive.by_name("shapes.txt")?).deserialize::<ShapePoint>()
+            read_csv(archive.by_name("shapes.txt")?).deserialize::<ShapePoint>()
         {
             let point = point?;
             points
@@ -293,15 +407,16 @@ impl Network {
 
         let candidates = &mut self.candidates;
         self.timetable
-            .load(city, &mut archive, path, today, &self.shapes, |trip| {
+            .load(source, &mut archive, today, &self.shapes, national_stops, |trip| {
                 let (Some(shape_id), Some(direction_id)) = (&trip.shape_id, trip.direction_id)
                 else {
                     return;
                 };
                 let shape = format!("{city}:{shape_id}");
-                let route_key = format!("{city}:route:{}:{direction_id}", trip.route_id);
-                for key in city.exact_key(trip).into_iter().chain([route_key]) {
-                    let shapes = candidates.entry(key).or_default();
+                for route in std::iter::once(trip.route_id.as_str()).chain(trip.route_variant()) {
+                    let shapes = candidates
+                        .entry(format!("{city}:route:{route}:{direction_id}"))
+                        .or_default();
                     if !shapes.contains(&shape) {
                         shapes.push(shape.clone());
                     }
@@ -310,21 +425,46 @@ impl Network {
     }
 
     fn group_places(&mut self) -> Vec<Place> {
+        let consecutive = self.timetable.consecutive_stop_pairs();
         let stops = &mut self.timetable.stops;
         let mut hubs: HashMap<String, Vec<usize>> = HashMap::new();
         let mut clusters: HashMap<String, Vec<Vec<usize>>> = HashMap::new();
+        let mut is_numbered = vec![false; stops.len()];
+
         for (index, stop) in stops.iter().enumerate() {
             if let Some(parent) = &stop.parent {
                 hubs.entry(parent.clone()).or_default().push(index);
                 continue;
             }
             let city = stop.id.split(':').next().unwrap_or_default();
-            let name_key = format!("{city} {}", split_side(&stop.name).0);
+            let (side_base, side) = split_side(&stop.name);
+            let base = if side.is_some() {
+                side_base
+            } else if let Some((num_base, _)) = split_number(side_base) {
+                is_numbered[index] = true;
+                num_base
+            } else {
+                side_base
+            };
+            let name_key = format!("{city} {base}");
             let name_clusters = clusters.entry(name_key).or_default();
             let cluster = name_clusters.iter_mut().find(|members| {
-                members
+                let is_near = members
                     .iter()
-                    .any(|&member| meters_between(&stops[member], stop) < PLACE_RADIUS_METERS)
+                    .any(|&member| meters_between(&stops[member], stop) < PLACE_RADIUS_METERS);
+                if !is_near {
+                    return false;
+                }
+                let check_consecutive =
+                    is_numbered[index] || members.iter().any(|&member| is_numbered[member]);
+                if check_consecutive
+                    && members
+                        .iter()
+                        .any(|&member| consecutive.contains(&(member.min(index), member.max(index))))
+                {
+                    return false;
+                }
+                true
             });
             match cluster {
                 Some(members) => members.push(index),
@@ -343,9 +483,21 @@ impl Network {
             );
         let mut places = Vec::new();
         for (parent, members) in groups {
+            let strip_numbers = parent.is_none()
+                && members.len() > 1
+                && members.iter().any(|&member| is_numbered[member])
+                && members
+                    .iter()
+                    .any(|&member| stops[member].name != stops[members[0]].name);
+
             let mut name_counts: Vec<(&str, usize)> = Vec::new();
             for &member in &members {
-                let name = stops[member].name.as_str();
+                let (side_base, _) = split_side(&stops[member].name);
+                let name = if strip_numbers {
+                    split_number(side_base).map_or(side_base, |(base, _)| base)
+                } else {
+                    side_base
+                };
                 match name_counts.iter_mut().find(|(counted, _)| *counted == name) {
                     Some((_, count)) => *count += 1,
                     None => name_counts.push((name, 1)),
@@ -358,18 +510,33 @@ impl Network {
                 }
             }
             let count = members.len() as f64;
+            let mode = members
+                .iter()
+                .map(|&member| stops[member].mode)
+                .max_by_key(|mode| mode.priority())
+                .unwrap_or(Mode::Bus);
             places.push(Place {
                 id: parent
                     .clone()
                     .unwrap_or_else(|| stops[members[0]].id.clone()),
-                name: split_side(most_common.0).0.to_string(),
+                name: most_common.0.to_string(),
                 lon: members.iter().map(|&member| stops[member].lon).sum::<f64>() / count,
                 lat: members.iter().map(|&member| stops[member].lat).sum::<f64>() / count,
                 is_hub: parent.is_some(),
+                mode,
             });
             let id = &places.last().unwrap().id;
             for &member in &members {
                 stops[member].place = id.clone();
+                if strip_numbers
+                    && stops[member].platform.is_none()
+                    && let Some((base, number)) = split_number(&stops[member].name)
+                    && number.len() <= 2
+                {
+                    let (base, number) = (base.to_string(), number.to_string());
+                    stops[member].name = base;
+                    stops[member].platform = Some(number);
+                }
             }
         }
         places.sort_by(|a, b| a.id.cmp(&b.id));
@@ -379,14 +546,20 @@ impl Network {
     pub fn locate(
         &self,
         trip_shape: Option<&String>,
-        keys: &[String],
+        route_key: Option<&str>,
         lon: f64,
         lat: f64,
         previous: Option<&Located>,
+        is_train: bool,
     ) -> Option<Located> {
+        let max_offset = if is_train {
+            TRAIN_MAX_OFFSET_METERS
+        } else {
+            MAX_OFFSET_METERS
+        };
         let candidates = match trip_shape {
             Some(shape) => std::slice::from_ref(shape),
-            None => keys.iter().find_map(|key| self.candidates.get(key))?,
+            None => self.candidates.get(route_key?)?,
         };
         let mut best: Option<(f64, Located)> = None;
 
@@ -405,7 +578,7 @@ impl Network {
             });
             let Some((offset, distance)) = window
                 .and_then(|window| shape.project(lon, lat, Some(window), previous_distance))
-                .filter(|(offset, _)| *offset <= MAX_OFFSET_METERS)
+                .filter(|(offset, _)| *offset <= max_offset)
                 .or_else(|| shape.project(lon, lat, None, None))
             else {
                 continue;
@@ -416,7 +589,7 @@ impl Network {
                 offset
             };
 
-            if offset <= MAX_OFFSET_METERS
+            if offset <= max_offset
                 && best
                     .as_ref()
                     .is_none_or(|(best_score, _)| score < *best_score)
@@ -433,15 +606,94 @@ impl Network {
 
         best.map(|(_, located)| located)
     }
-}
 
-pub fn split_side(name: &str) -> (&str, Option<&str>) {
-    match name.rsplit_once(' ') {
-        Some((base, side @ ("E" | "P"))) => (base, Some(side)),
-        _ => (name, None),
+    pub fn offset(&self, shape_key: &str, lon: f64, lat: f64) -> Option<f64> {
+        let (offset, _) = self.shapes.get(shape_key)?.project(lon, lat, None, None)?;
+        Some(offset)
     }
 }
 
+pub fn split_side(name: &str) -> (&str, Option<&str>) {
+    let trimmed = name.trim_end();
+    if let Some(inside) = trimmed.strip_suffix(')')
+        && let Some((base, paren)) = inside.rsplit_once('(')
+    {
+        let side = paren.trim();
+        let base = base.trim_end();
+        if !base.is_empty() && matches!(side, "E" | "P" | "L" | "I") {
+            return (base, Some(side));
+        }
+    }
+    match trimmed.rsplit_once(' ') {
+        Some((base, side))
+            if !base.trim_end().is_empty()
+                && ((side.len() == 1 && side.as_bytes()[0].is_ascii_uppercase())
+                    || matches!(side, "E1" | "E2" | "P1" | "P2")) =>
+        {
+            (base.trim_end(), Some(side))
+        }
+        _ => (trimmed, None),
+    }
+}
+
+fn split_number(name: &str) -> Option<(&str, &str)> {
+    let trimmed = name.trim_end();
+    let (base, number) = trimmed.rsplit_once(' ')?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let base = base.trim_end();
+    if base.is_empty() {
+        return None;
+    }
+    Some((base, number))
+}
+
+pub fn meters_between_coords(lon_a: f64, lat_a: f64, lon_b: f64, lat_b: f64) -> f64 {
+    ((lon_a - lon_b) * lat_b.to_radians().cos()).hypot(lat_a - lat_b) * METERS_PER_DEGREE
+}
+
 fn meters_between(a: &Stop, b: &Stop) -> f64 {
-    ((a.lon - b.lon) * b.lat.to_radians().cos()).hypot(a.lat - b.lat) * METERS_PER_DEGREE
+    meters_between_coords(a.lon, a.lat, b.lon, b.lat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_explicit_sides_and_parens() {
+        assert_eq!(split_side("Kaartintie E"), ("Kaartintie", Some("E")));
+        assert_eq!(split_side("Ainola L"), ("Ainola", Some("L")));
+        assert_eq!(split_side("Ainola I"), ("Ainola", Some("I")));
+        assert_eq!(split_side("Hakametsä B"), ("Hakametsä", Some("B")));
+        assert_eq!(split_side("Sorin aukio G"), ("Sorin aukio", Some("G")));
+        assert_eq!(split_side("Keskustori K"), ("Keskustori", Some("K")));
+        assert_eq!(
+            split_side("Kaakkurin ramppi P2"),
+            ("Kaakkurin ramppi", Some("P2"))
+        );
+        assert_eq!(split_side("Muurahaistie ( L)"), ("Muurahaistie", Some("L")));
+        assert_eq!(
+            split_side("Mullinkoskentie (Hevoshaka) ( P)"),
+            ("Mullinkoskentie (Hevoshaka)", Some("P"))
+        );
+        assert_eq!(
+            split_side("Turun satama (Viking)"),
+            ("Turun satama (Viking)", None)
+        );
+        assert_eq!(split_side("Kaakkurin th"), ("Kaakkurin th", None));
+    }
+
+    #[test]
+    fn splits_trailing_numbers() {
+        assert_eq!(split_number("Tervala 1"), Some(("Tervala", "1")));
+        assert_eq!(
+            split_number("Leppävaaran asema, lait. 42"),
+            Some(("Leppävaaran asema, lait.", "42"))
+        );
+        assert_eq!(split_number("Kemintie 2423"), Some(("Kemintie", "2423")));
+        assert_eq!(split_number("Kaartintie"), None);
+        assert_eq!(split_number("Kaartintie 2A"), None);
+    }
 }

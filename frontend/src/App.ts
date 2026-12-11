@@ -3,12 +3,7 @@ import { Html } from "@effect/ui/html"
 import { Schema } from "effect"
 import { AppRoute } from "./routes.ts"
 import { Area, AreaSheet, nextStopIndex, Sheet, SelectionPanel, StopPanel, TripPanel } from "./SelectionPanel.ts"
-import { City, Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
-
-const CITY_LABELS: Record<City, string> = {
-  hsl: "HSL",
-  oulu: "Oulu"
-}
+import { Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
 
 const MODE_LABELS: Record<Mode, string> = {
   bus: "Bus",
@@ -19,7 +14,6 @@ const MODE_LABELS: Record<Mode, string> = {
 }
 
 const AppMessage = UiSchema.TaggedEnum({
-  ClickedCity: { city: City },
   ClickedMode: { mode: Mode },
   ChangedRoute: { route: AppRoute },
   TappedMap: { route: AppRoute },
@@ -47,7 +41,6 @@ export const App = Html.component({
   name: "App",
   props: Schema.Struct({ route: AppRoute }),
   model: Schema.Struct({
-    cities: Schema.Array(City),
     modes: Schema.Array(Mode),
     route: AppRoute,
     vehicle: Schema.NullOr(SelectedVehicle),
@@ -61,7 +54,6 @@ export const App = Html.component({
   message: AppMessage
 }).make({
   init: ($) => ({
-    cities: City.literals,
     modes: Mode.literals,
     route: $.props.route,
     vehicle: null,
@@ -73,7 +65,6 @@ export const App = Html.component({
     locateCount: 0
   }),
   update: {
-    ClickedCity: ($, { city }) => $.evolve({ cities: (cities) => toggle(cities, city) }),
     ClickedMode: ($, { mode }) => $.evolve({ modes: (modes) => toggle(modes, mode) }),
     ChangedRoute: ($, { route }) => {
       if (AppRoute.print(route) === AppRoute.print($.model.route)) {
@@ -117,7 +108,6 @@ export const App = Html.component({
     return h.main(
       h.div.class("map").onMount(
         ShowVehicles({
-          cities: model.cities,
           modes: model.modes,
           selectedId,
           labeledIds,
@@ -177,14 +167,6 @@ export const App = Html.component({
             )
           ),
           h.div.class("filters-bottom").children(
-            h.div.class("filter-group").children(
-              ...City.literals.map((city) =>
-                h.button
-                  .attrs({ type: "button", "aria-pressed": model.cities.includes(city) ? "true" : "false" })
-                  .on("click", AppMessage.ClickedCity({ city }))
-                  .children(CITY_LABELS[city])
-              )
-            ),
             h.button
               .class("filters-toggle")
               .attrs({

@@ -18,6 +18,7 @@ export interface Sample {
 
 export interface Report {
   readonly time: number
+  readonly sentAt: number
   readonly lon: number
   readonly lat: number
   readonly lonPerMs: number
@@ -26,6 +27,8 @@ export interface Report {
   readonly distance: number | null
   readonly speed: number
   readonly acceleration: number
+  readonly maxPredictMs: number
+  readonly correctionSeconds: number
   readonly isDoorOpen: boolean
   readonly isAtStop: boolean
 }
@@ -49,10 +52,18 @@ export interface Timing {
   readonly isResuming: boolean
 }
 
-export const MAX_PREDICT_MS = 4000
-const CORRECTION_SECONDS = 1.5
+const MIN_PREDICT_MS = 4000
+const MAX_PREDICT_MS = 30000
+const PREDICT_GAPS = 3
+const MIN_CORRECTION_SECONDS = 1.5
+const MAX_CORRECTION_SECONDS = 5
+const CORRECTION_GAPS = 0.3
+const MIN_TIMING_SPEED = 3
+const SPEED_SMOOTHING_MS = 6000
+const MAX_TIME_SHIFT_MS = 4000
 const MAX_BACKTRACK_METERS = 50
 const SNAP_METERS = 150
+const SNAP_SECONDS = 10
 const MIN_ACCELERATION = -3
 const MAX_ACCELERATION = 2
 const METERS_PER_DEGREE = 111_320
@@ -72,21 +83,28 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
   const isRepeat = previous !== undefined && lon === previous.lon && lat === previous.lat && shape === previous.shape
   if (isRepeat) return { ...previous, isDoorOpen, isAtStop }
 
-  const time = sample.time * 1000
-  const elapsed = previous === undefined ? 0 : time - previous.time
   const isSameShape = previous !== undefined && shape !== null && previous.shape === shape
-  const shapeSpeed = isSameShape && distance !== null && previous.distance !== null
-    ? (distance - previous.distance) / elapsed * 1000
-    : 0
+  const sentAt = sample.time * 1000
+  const averageSpeed = previous === undefined || speed === null ? 0 : (speed + previous.speed) / 2
+  const travelled = isSameShape && distance !== null && previous.distance !== null ? distance - previous.distance : 0
+  const time = previous !== undefined && travelled > 0 && averageSpeed > MIN_TIMING_SPEED
+    ? Math.min(sentAt, Math.max(sentAt - MAX_TIME_SHIFT_MS, previous.sentAt + travelled / averageSpeed * 1000))
+    : sentAt
+  const elapsed = previous === undefined ? 0 : time - previous.time
+  const sentGap = previous === undefined ? 0 : sentAt - previous.sentAt
+  const shapeSpeed = elapsed > 0 ? travelled / elapsed * 1000 : 0
 
   const radians = (heading ?? 0) * Math.PI / 180
   const metersPerMs = (speed ?? 0) / 1000
   const isHeadingKnown = speed !== null && heading !== null
-  const metersPerSecond = speed ?? Math.max(0, shapeSpeed)
-  const estimatedAcceleration = previous === undefined ? 0 : (metersPerSecond - previous.speed) / elapsed * 1000
+  const metersPerSecond = speed ?? (previous === undefined
+    ? Math.max(0, shapeSpeed)
+    : previous.speed + (Math.max(0, shapeSpeed) - previous.speed) * Math.min(1, elapsed / SPEED_SMOOTHING_MS))
+  const estimatedAcceleration = previous === undefined || speed === null ? 0 : (metersPerSecond - previous.speed) / elapsed * 1000
 
   return {
     time,
+    sentAt,
     lon,
     lat,
     lonPerMs: isHeadingKnown
@@ -99,6 +117,8 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     distance,
     speed: metersPerSecond,
     acceleration: Math.min(MAX_ACCELERATION, Math.max(MIN_ACCELERATION, sample.acceleration ?? estimatedAcceleration)),
+    maxPredictMs: sentAt - time + (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS))),
+    correctionSeconds: Math.min(MAX_CORRECTION_SECONDS, Math.max(MIN_CORRECTION_SECONDS, sentGap / 1000 * CORRECTION_GAPS)),
     isDoorOpen,
     isAtStop
   }
@@ -158,7 +178,7 @@ export const planFor = (report: Report): Plan => {
 export const step = (motion: Motion, report: Report, shape: Shape | null, plan: Plan, timing: Timing) => {
   const { predictMs, frameSeconds, isResuming } = timing
   const seconds = predictMs / 1000
-  const isPredicting = predictMs < MAX_PREDICT_MS
+  const isPredicting = predictMs < report.maxPredictMs
 
   if (shape === null || report.distance === null) {
     motion.shape = null
@@ -169,8 +189,8 @@ export const step = (motion: Motion, report: Report, shape: Shape | null, plan: 
       motion.lat = targetLat
     }
     const msPerSecond = isPredicting ? 1000 : 0
-    motion.lon += (report.lonPerMs * msPerSecond + (targetLon - motion.lon) / CORRECTION_SECONDS) * frameSeconds
-    motion.lat += (report.latPerMs * msPerSecond + (targetLat - motion.lat) / CORRECTION_SECONDS) * frameSeconds
+    motion.lon += (report.lonPerMs * msPerSecond + (targetLon - motion.lon) / report.correctionSeconds) * frameSeconds
+    motion.lat += (report.latPerMs * msPerSecond + (targetLat - motion.lat) / report.correctionSeconds) * frameSeconds
     motion.heading = bearing([report.lon, report.lat], [report.lon + report.lonPerMs, report.lat + report.latPerMs]) ?? motion.heading
     return
   }
@@ -192,15 +212,15 @@ export const step = (motion: Motion, report: Report, shape: Shape | null, plan: 
     ? Math.max(0, report.speed + acceleration * seconds)
     : 0
 
-  const isFarOff = Math.abs(target - motion.distance) > SNAP_METERS
+  const isFarOff = Math.abs(target - motion.distance) > Math.max(SNAP_METERS, report.speed * SNAP_SECONDS)
   if (motion.shape !== report.shape || isResuming || isFarOff) {
     motion.shape = report.shape
     motion.distance = target
   }
 
   const error = target - motion.distance
-  const speed = expectedSpeed + error / CORRECTION_SECONDS
-  const isBacktracking = error < -MAX_BACKTRACK_METERS
+  const speed = expectedSpeed + error / report.correctionSeconds
+  const isBacktracking = error < -MAX_BACKTRACK_METERS || plan.kind === "stopped"
   motion.distance += (isBacktracking ? speed : Math.max(0, speed)) * frameSeconds
 
   const [lon, lat] = smoothPointAt(shape, motion.distance)

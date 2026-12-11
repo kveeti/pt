@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 
 use anyhow::Context;
@@ -6,7 +6,10 @@ use chrono::{Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone};
 use chrono_tz::Europe::Helsinki;
 use serde::{Deserialize, Serialize};
 
-use crate::gtfs::{BYTE_ORDER_MARK, City, Shape, Stop, Trip, split_side};
+use crate::gtfs::{
+    BYTE_ORDER_MARK, Shape, Source, Stop, Trip, meters_between_coords, read_csv, split_side,
+};
+use crate::realtime::TripDescriptor;
 use crate::tiles::{STOP_ZOOM, tile_of};
 use crate::tracker::TrackedTrip;
 
@@ -15,19 +18,20 @@ const HOUR_SECONDS: i64 = 60 * 60;
 const MIN_HOURS: i64 = 3;
 const MAX_HOURS: i64 = 24;
 const FILL_DEPARTURES: usize = 60;
+const CROSS_FEED_MERGE_RADIUS_METERS: f64 = 300.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TripIndex(u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct StopIndex(u32);
+pub struct StopIndex(u32);
 
 #[derive(Clone, Copy)]
 struct PatternIndex(u32);
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Mode {
+pub enum Mode {
     Bus,
     Tram,
     Metro,
@@ -45,6 +49,20 @@ impl Mode {
             _ => Mode::Bus,
         }
     }
+
+    pub fn is_bus(&self) -> bool {
+        *self == Mode::Bus
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Mode::Bus => 0,
+            Mode::Tram => 1,
+            Mode::Ferry => 2,
+            Mode::Metro => 3,
+            Mode::Train => 4,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -54,8 +72,9 @@ pub struct Timetable {
     stop_indexes: HashMap<String, StopIndex>,
     tile_stops: HashMap<(u32, u32), Vec<StopIndex>>,
     trip_ids: HashMap<String, TripIndex>,
+    train_trips: HashMap<(String, u32), TripIndex>,
     departures: Vec<Vec<(i64, TripIndex, u32)>>,
-    vehicle_keys: HashMap<String, Vec<TripIndex>>,
+    start_keys: HashMap<String, Vec<TripIndex>>,
     patterns: Vec<Pattern>,
 }
 
@@ -77,6 +96,21 @@ pub struct StopTime {
 }
 
 impl StopTime {
+    #[cfg(test)]
+    pub fn test(sequence: u32, arrival: u32, departure: u32, is_timepoint: bool) -> StopTime {
+        StopTime {
+            sequence,
+            stop: StopIndex(0),
+            arrival,
+            departure,
+            is_timepoint,
+        }
+    }
+
+    pub fn stop(&self) -> StopIndex {
+        self.stop
+    }
+
     pub fn arrival(&self) -> i64 {
         self.arrival.into()
     }
@@ -109,6 +143,8 @@ struct SquareTrip {
 struct SquareStop {
     id: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
     lon: f64,
     lat: f64,
     departures: Vec<(usize, i64, u32)>,
@@ -121,7 +157,8 @@ pub struct LiveTrip {
     vehicle: Option<String>,
     is_canceled: bool,
     passed_count: usize,
-    delays: Vec<Option<i64>>,
+    arrivals: Vec<Option<i64>>,
+    departures: Vec<Option<i64>>,
     skipped: Vec<usize>,
 }
 
@@ -139,13 +176,18 @@ pub struct TripSchedule {
 struct TripStop {
     id: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
     position: [f64; 2],
-    time: i64,
+    arrival: i64,
+    departure: i64,
 }
 
 #[derive(Serialize)]
 pub struct StopSchedule {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
     code: String,
     position: [f64; 2],
     trips: Vec<SquareTrip>,
@@ -193,6 +235,8 @@ struct StopRow {
     parent_station: String,
     #[serde(default)]
     platform_code: String,
+    #[serde(default)]
+    digistop_id: String,
 }
 
 struct Instance {
@@ -200,51 +244,54 @@ struct Instance {
     date: NaiveDate,
     midnight: i64,
     route_id: String,
+    route_variant: Option<String>,
     direction: Option<u8>,
-    trip_id: String,
     shape: Option<String>,
 }
 
 impl Timetable {
     pub fn load(
         &mut self,
-        city: City,
+        source: &Source,
         archive: &mut zip::ZipArchive<File>,
-        path: &str,
         today: NaiveDate,
         shapes: &HashMap<String, Shape>,
+        national_stops: &mut HashMap<String, Vec<StopIndex>>,
         mut on_trip: impl FnMut(&Trip),
     ) -> anyhow::Result<()> {
+        let city = source.id;
         let dates: Vec<NaiveDate> = SERVICE_DAYS
             .iter()
             .filter_map(|offset| today.checked_add_signed(TimeDelta::days(*offset)))
             .collect();
 
         let mut active: HashMap<String, Vec<NaiveDate>> = HashMap::new();
-        for row in csv::Reader::from_reader(archive.by_name("calendar.txt")?).deserialize() {
-            let row: CalendarRow = row?;
-            let flags = [
-                row.monday,
-                row.tuesday,
-                row.wednesday,
-                row.thursday,
-                row.friday,
-                row.saturday,
-                row.sunday,
-            ];
-            let (start, end) = (parse_date(&row.start_date)?, parse_date(&row.end_date)?);
-            for date in &dates {
-                let weekday = date.weekday().num_days_from_monday() as usize;
-                let is_running = (start..=end).contains(date) && flags[weekday] == 1;
-                if is_running {
-                    active
-                        .entry(row.service_id.clone())
-                        .or_default()
-                        .push(*date);
+        if let Ok(calendar) = archive.by_name("calendar.txt") {
+            for row in read_csv(calendar).deserialize() {
+                let row: CalendarRow = row?;
+                let flags = [
+                    row.monday,
+                    row.tuesday,
+                    row.wednesday,
+                    row.thursday,
+                    row.friday,
+                    row.saturday,
+                    row.sunday,
+                ];
+                let (start, end) = (parse_date(&row.start_date)?, parse_date(&row.end_date)?);
+                for date in &dates {
+                    let weekday = date.weekday().num_days_from_monday() as usize;
+                    let is_running = (start..=end).contains(date) && flags[weekday] == 1;
+                    if is_running {
+                        active
+                            .entry(row.service_id.clone())
+                            .or_default()
+                            .push(*date);
+                    }
                 }
             }
         }
-        for row in csv::Reader::from_reader(archive.by_name("calendar_dates.txt")?).deserialize() {
+        for row in read_csv(archive.by_name("calendar_dates.txt")?).deserialize() {
             let row: CalendarDateRow = row?;
             let date = parse_date(&row.date)?;
             if !dates.contains(&date) {
@@ -258,7 +305,7 @@ impl Timetable {
         }
 
         let mut routes = HashMap::new();
-        for row in csv::Reader::from_reader(archive.by_name("routes.txt")?).deserialize() {
+        for row in read_csv(archive.by_name("routes.txt")?).deserialize() {
             let row: RouteRow = row?;
             routes.insert(
                 row.route_id,
@@ -268,23 +315,36 @@ impl Timetable {
 
         let mut instances: Vec<Instance> = Vec::new();
         let mut instances_by_trip: HashMap<String, Vec<usize>> = HashMap::new();
-        for row in csv::Reader::from_reader(archive.by_name("trips.txt")?).deserialize() {
+        for row in read_csv(archive.by_name("trips.txt")?).deserialize() {
             let row: Trip = row?;
+            let (route, mode) = routes
+                .get(&row.route_id)
+                .cloned()
+                .unwrap_or((String::new(), Mode::Bus));
+            if source.is_without_trains && mode == Mode::Train {
+                continue;
+            }
             on_trip(&row);
             let Some(running) = active.get(&row.service_id) else {
                 continue;
             };
             for date in running {
                 let trip = TripIndex(self.trips.len() as u32);
-                let id = format!("{city}:{}:{}", date.format("%Y%m%d"), row.trip_id);
-                let (route, mode) = routes
-                    .get(&row.route_id)
-                    .cloned()
-                    .unwrap_or((String::new(), Mode::Bus));
+                let day = date.format("%Y%m%d").to_string();
+                let id = format!("{city}:{day}:{}", row.trip_id);
                 self.trip_ids.insert(id.clone(), trip);
+                if city == "digitraffic"
+                    && let Some(number) = row
+                        .trip_id
+                        .split('_')
+                        .next()
+                        .and_then(|part| part.parse::<u32>().ok())
+                {
+                    self.train_trips.insert((day, number), trip);
+                }
                 self.trips.push(ScheduledTrip {
                     id,
-                    route,
+                    route: route.clone(),
                     mode,
                     headsign: row.trip_headsign.clone(),
                     stop_times: Vec::new(),
@@ -299,8 +359,8 @@ impl Timetable {
                     date: *date,
                     midnight: service_midnight(*date)?,
                     route_id: row.route_id.clone(),
+                    route_variant: row.route_variant().map(str::to_string),
                     direction: row.direction_id,
-                    trip_id: row.trip_id.clone(),
                     shape: row
                         .shape_id
                         .as_ref()
@@ -310,12 +370,12 @@ impl Timetable {
         }
 
         let mut stop_rows = HashMap::new();
-        for row in csv::Reader::from_reader(archive.by_name("stops.txt")?).deserialize() {
+        for row in read_csv(archive.by_name("stops.txt")?).deserialize() {
             let row: StopRow = row?;
             stop_rows.insert(row.stop_id.clone(), row);
         }
 
-        let mut reader = csv::Reader::from_reader(archive.by_name("stop_times.txt")?);
+        let mut reader = read_csv(archive.by_name("stop_times.txt")?);
         let headers = reader.byte_headers()?.clone();
         let column = |name: &str| {
             headers
@@ -323,7 +383,7 @@ impl Timetable {
                 .position(|header| {
                     header.strip_prefix(BYTE_ORDER_MARK).unwrap_or(header) == name.as_bytes()
                 })
-                .with_context(|| format!("{path} stop_times.txt has no {name}"))
+                .with_context(|| format!("stop_times.txt has no {name}"))
         };
         let (trip_column, arrival_column, departure_column, stop_column, sequence_column) = (
             column("trip_id")?,
@@ -334,6 +394,7 @@ impl Timetable {
         );
         let timepoint_column = column("timepoint").ok();
 
+        let first_stop = self.stops.len();
         let mut city_stops: HashMap<String, StopIndex> = HashMap::new();
         let mut record = csv::ByteRecord::new();
         while reader.read_byte_record(&mut record)? {
@@ -353,27 +414,86 @@ impl Timetable {
                     let (Some(lon), Some(lat)) = (row.stop_lon, row.stop_lat) else {
                         continue;
                     };
-                    let stop = StopIndex(self.stops.len() as u32);
+                    let mode = self.trips[instances[trip_instances[0]].trip.0 as usize].mode;
+                    let national_id = if row.digistop_id.is_empty() {
+                        stop_id
+                    } else {
+                        row.digistop_id.as_str()
+                    };
+                    let merged = national_stops
+                        .get(national_id)
+                        .and_then(|candidates| {
+                            candidates.iter().copied().find(|&candidate| {
+                                let index = candidate.0 as usize;
+                                let existing = &self.stops[index];
+                                index < first_stop
+                                    && existing.mode == mode
+                                    && meters_between_coords(existing.lon, existing.lat, lon, lat)
+                                        <= CROSS_FEED_MERGE_RADIUS_METERS
+                            })
+                        });
                     let id = format!("{city}:{stop_id}");
-                    self.tile_stops
-                        .entry(tile_of(STOP_ZOOM, lon, lat))
-                        .or_default()
-                        .push(stop);
-                    self.stops.push(Stop {
-                        id: id.clone(),
-                        name: row.stop_name.clone(),
-                        code: row.stop_code.clone(),
-                        lon,
-                        lat,
-                        place: id.clone(),
-                        platform: Some(row.platform_code.trim())
-                            .filter(|platform| !platform.is_empty())
-                            .or(split_side(&row.stop_name).1)
-                            .map(str::to_string),
-                        parent: Some(row.parent_station.trim())
-                            .filter(|parent| !parent.is_empty())
-                            .map(|parent| format!("{city}:{parent}")),
-                    });
+                    let stop = match merged {
+                        Some(existing) => existing,
+                        None => {
+                            let stop = StopIndex(self.stops.len() as u32);
+                            self.tile_stops
+                                .entry(tile_of(STOP_ZOOM, lon, lat))
+                                .or_default()
+                                .push(stop);
+                            let parent_station = row.parent_station.trim();
+                            let platform_code = row.platform_code.trim();
+                            let (name, platform) = if !platform_code.is_empty() {
+                                if row.stop_name == platform_code {
+                                    let parent_name = stop_rows
+                                        .get(parent_station)
+                                        .map(|parent| parent.stop_name.as_str())
+                                        .filter(|name| !name.is_empty());
+                                    match parent_name {
+                                        Some(parent_name) if parent_name.ends_with(platform_code) => {
+                                            (parent_name.to_string(), None)
+                                        }
+                                        Some(parent_name) => (
+                                            parent_name.to_string(),
+                                            Some(platform_code.to_string()),
+                                        ),
+                                        None => (
+                                            row.stop_name.clone(),
+                                            Some(platform_code.to_string()),
+                                        ),
+                                    }
+                                } else if let Some(prefix) = row.stop_name.strip_suffix(platform_code)
+                                    && let Some(base) = prefix.strip_suffix(' ')
+                                    && !base.trim_end().is_empty()
+                                {
+                                    (base.trim_end().to_string(), Some(platform_code.to_string()))
+                                } else {
+                                    (row.stop_name.clone(), Some(platform_code.to_string()))
+                                }
+                            } else {
+                                let (base, side) = split_side(&row.stop_name);
+                                (base.to_string(), side.map(str::to_string))
+                            };
+                            self.stops.push(Stop {
+                                id: id.clone(),
+                                name,
+                                code: row.stop_code.clone(),
+                                lon,
+                                lat,
+                                place: id.clone(),
+                                platform,
+                                mode: Mode::Bus,
+                                parent: Some(parent_station)
+                                    .filter(|parent| !parent.is_empty())
+                                    .map(|parent| format!("{city}:{parent}")),
+                            });
+                            national_stops
+                                .entry(national_id.to_string())
+                                .or_default()
+                                .push(stop);
+                            stop
+                        }
+                    };
                     self.stop_indexes.insert(id, stop);
                     city_stops.insert(stop_id.to_string(), stop);
                     stop
@@ -445,28 +565,24 @@ impl Timetable {
                     .unwrap_or_default();
             }
 
-            let key = match city {
-                City::Hsl => {
-                    let start_minutes = (first.departure() - instance.midnight) / 60 % (24 * 60);
-                    instance.direction.map(|direction| {
-                        format!(
-                            "hsl:{}:{direction}:{}:{:02}:{:02}",
-                            instance.route_id,
-                            instance.date.format("%Y-%m-%d"),
-                            start_minutes / 60,
-                            start_minutes % 60
-                        )
-                    })
+            if let Some(direction) = instance.direction {
+                let start_minutes = (first.departure() - instance.midnight) / 60 % (24 * 60);
+                let day = instance.date.format("%Y%m%d");
+                let (hour, minute) = (start_minutes / 60, start_minutes % 60);
+                for route in std::iter::once(instance.route_id.as_str())
+                    .chain(instance.route_variant.as_deref())
+                {
+                    let key = format!("{city}:{route}:{direction}:{day}:{hour:02}:{minute:02}");
+                    self.start_keys.entry(key).or_default().push(instance.trip);
                 }
-                City::Oulu => Some(format!("{city}:{}", instance.trip_id)),
-            };
-            if let Some(key) = key {
-                self.vehicle_keys
-                    .entry(key)
-                    .or_default()
-                    .push(instance.trip);
             }
 
+            for stop_time in &trip.stop_times {
+                let stop = &mut self.stops[stop_time.stop.0 as usize];
+                if trip.mode.priority() > stop.mode.priority() {
+                    stop.mode = trip.mode;
+                }
+            }
             let boarding_stops = trip.stop_times.len().saturating_sub(1);
             for (position, stop_time) in trip.stop_times[..boarding_stops].iter().enumerate() {
                 self.departures[stop_time.stop.0 as usize].push((
@@ -484,21 +600,59 @@ impl Timetable {
         Ok(())
     }
 
-    pub fn trip_for(&self, key: &str, now: i64) -> Option<TripIndex> {
-        self.vehicle_keys
-            .get(key)?
-            .iter()
-            .copied()
-            .min_by_key(|trip| {
-                let stop_times = &self.trips[trip.0 as usize].stop_times;
-                let start = stop_times
-                    .first()
-                    .map_or(i64::MAX, |stop_time| stop_time.departure());
-                let end = stop_times
-                    .last()
-                    .map_or(i64::MIN, |stop_time| stop_time.arrival());
-                (start - now).max(now - end).max(0)
-            })
+    pub fn find(&self, city: &str, trip: &TripDescriptor, now: i64) -> Option<TripIndex> {
+        let date = trip.start_date.as_deref();
+        if let Some(trip_id) = &trip.trip_id {
+            let on_date = |date: &str| {
+                self.trip_ids
+                    .get(&format!("{city}:{date}:{trip_id}"))
+                    .copied()
+            };
+            if let Some(matched) = date.and_then(on_date)
+                && self.distance_to_now(matched, now) <= 6 * HOUR_SECONDS
+            {
+                return Some(matched);
+            }
+            let today = Helsinki.timestamp_opt(now, 0).single()?.date_naive();
+            let nearby = SERVICE_DAYS
+                .iter()
+                .filter_map(|offset| today.checked_add_signed(TimeDelta::days(*offset)))
+                .filter_map(|date| on_date(&date.format("%Y%m%d").to_string()))
+                .chain(date.and_then(on_date));
+            return self.closest(nearby, now);
+        }
+
+        let mut start = trip.start_time.as_deref()?.split(':');
+        let hours: u32 = start.next()?.parse().ok()?;
+        let minutes: u32 = start.next()?.parse().ok()?;
+        let key = format!(
+            "{city}:{}:{}:{}:{:02}:{minutes:02}",
+            trip.route_id.as_deref()?,
+            trip.direction_id?,
+            date?,
+            hours % 24
+        );
+        self.closest(self.start_keys.get(&key)?.iter().copied(), now)
+    }
+
+    pub fn find_train(&self, departure_date: &str, train_number: u32) -> Option<TripIndex> {
+        let day = departure_date.replace('-', "");
+        self.train_trips.get(&(day, train_number)).copied()
+    }
+
+    fn distance_to_now(&self, trip: TripIndex, now: i64) -> i64 {
+        let stop_times = &self.trips[trip.0 as usize].stop_times;
+        let start = stop_times
+            .first()
+            .map_or(i64::MAX, |stop_time| stop_time.departure());
+        let end = stop_times
+            .last()
+            .map_or(i64::MIN, |stop_time| stop_time.arrival());
+        (start - now).max(now - end).max(0)
+    }
+
+    fn closest(&self, trips: impl Iterator<Item = TripIndex>, now: i64) -> Option<TripIndex> {
+        trips.min_by_key(|&trip| self.distance_to_now(trip, now))
     }
 
     pub fn stop_times(&self, trip: TripIndex) -> &[StopTime] {
@@ -510,11 +664,28 @@ impl Timetable {
         Some(&self.patterns[pattern.0 as usize])
     }
 
+    pub fn stop_index(&self, id: &str) -> Option<StopIndex> {
+        self.stop_indexes.get(id).copied()
+    }
+
     pub fn stop_ids(&self, trip: TripIndex) -> impl Iterator<Item = &str> {
         self.trips[trip.0 as usize]
             .stop_times
             .iter()
             .map(|stop_time| self.stops[stop_time.stop.0 as usize].id.as_str())
+    }
+
+    pub fn consecutive_stop_pairs(&self) -> HashSet<(usize, usize)> {
+        let mut pairs = HashSet::new();
+        for trip in &self.trips {
+            for pair in trip.stop_times.windows(2) {
+                let (a, b) = (pair[0].stop.0 as usize, pair[1].stop.0 as usize);
+                if a != b {
+                    pairs.insert((a.min(b), a.max(b)));
+                }
+            }
+        }
+        pairs
     }
 
     pub fn tile_departures(&self, x: u32, y: u32, hour: i64) -> TileDepartures {
@@ -546,6 +717,7 @@ impl Timetable {
                 SquareStop {
                     id: stop.id.clone(),
                     name: stop.name.clone(),
+                    platform: stop.platform.clone(),
                     lon: stop.lon,
                     lat: stop.lat,
                     departures: self.slotted(
@@ -601,14 +773,23 @@ impl Timetable {
             vehicle,
             is_canceled: tracked.is_canceled,
             passed_count,
-            delays: scheduled
+            arrivals: scheduled
+                .stop_times
+                .iter()
+                .zip(&statuses)
+                .map(|(stop_time, status)| {
+                    status
+                        .arrival
+                        .map(|live_time| (live_time - stop_time.arrival() + 30).div_euclid(60))
+                })
+                .collect(),
+            departures: scheduled
                 .stop_times
                 .iter()
                 .zip(&statuses)
                 .map(|(stop_time, status)| {
                     status
                         .departure
-                        .or(status.arrival)
                         .map(|live_time| (live_time - stop_time.departure() + 30).div_euclid(60))
                 })
                 .collect(),
@@ -628,6 +809,7 @@ impl Timetable {
         let departures = self.slotted(&self.departures[index], &mut trips, &mut HashMap::new());
         Some(StopSchedule {
             name: stop.name.clone(),
+            platform: stop.platform.clone(),
             code: stop.code.clone(),
             position: [stop.lon, stop.lat],
             trips,
@@ -668,8 +850,10 @@ impl Timetable {
                     TripStop {
                         id: stop.id.clone(),
                         name: stop.name.clone(),
+                        platform: stop.platform.clone(),
                         position: [stop.lon, stop.lat],
-                        time: stop_time.departure(),
+                        arrival: stop_time.arrival(),
+                        departure: stop_time.departure(),
                     }
                 })
                 .collect(),

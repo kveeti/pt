@@ -27,6 +27,7 @@ export const Departure = Schema.Struct({
 
 const StopView = Schema.Struct({
   name: Schema.String,
+  platform: Schema.NullOr(Schema.String),
   code: Schema.String,
   departures: Schema.Array(Departure)
 })
@@ -37,6 +38,7 @@ export const Line = Schema.Struct({
   headsign: Schema.String,
   stop: Schema.NullOr(Schema.String),
   stopName: Schema.NullOr(Schema.String),
+  stopPlatform: Schema.NullOr(Schema.String),
   departures: Schema.Array(Departure),
   leaving: Schema.Array(Schema.String)
 })
@@ -49,6 +51,11 @@ export const Area = Schema.Struct({
 const TripStop = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
+  platform: Schema.NullOr(Schema.String),
+  arrival: Schema.Number,
+  departure: Schema.Number,
+  liveArrival: Schema.NullOr(Schema.Number),
+  liveDeparture: Schema.NullOr(Schema.Number),
   time: Schema.Number,
   liveTime: Schema.NullOr(Schema.Number),
   isPassed: Schema.Boolean,
@@ -102,6 +109,9 @@ const rowTimes = <M>(
     h.time.class(isLive ? "panel-row-time is-live" : "panel-row-time").children(format(row.liveTime ?? row.time))
   ]
 }
+
+const platformBadge = <M>(h: Html.H<M>, platform: string | null) =>
+  platform !== null && h.span.class("platform-badge").children(platform)
 
 const rowClass = (isCanceled: boolean, isPassed: boolean, isAnchor: boolean) =>
   [
@@ -322,13 +332,17 @@ export const SelectionPanel = <M>(
     const nextIndex = rows.findIndex((departure) => !departure.isPassed)
     return h.section.class(isStale ? "panel is-stale" : "panel").children(
       h.header.class("panel-header").children(
-        h.h2.class("panel-trip-title").children(stop?.name ?? "", " ", h.span.class("panel-stop-code").children(stop?.code ?? "")),
+        h.h2.class("panel-stop-title panel-trip-title").children(
+          h.span.class("panel-stop-name").children(stop?.name ?? ""),
+          platformBadge(h, stop?.platform ?? null),
+          stop !== null && stop.code !== "" && h.span.class("panel-stop-code").children(stop.code)
+        ),
         close
       ),
       h.ol.class("panel-list").onMount(ScrollToNow({ key: route.params.id, isLoaded: departures !== null && !isStale })).children(
         ...rows.map((departure, index) =>
           h.li.class(rowClass(departure.isCanceled, departure.isPassed, index === nextIndex)).children(
-            h.span.class("route-badge").children(departure.route),
+            h.span.class(`route-badge mode-${departure.mode}`).children(departure.route),
             h.a
               .class("panel-row-name")
               .attrs({ href: AppRoute.Trip.href({ params: { id: departure.trip } }) })
@@ -346,6 +360,7 @@ export const SelectionPanel = <M>(
   const stops = trip?.value?.stops ?? []
   const nextIndex = trip === null ? -1 : nextStopIndex(trip)
   const isCanceled = trip?.value?.isCanceled ?? false
+  const isEnded = !isCanceled && (options.vehicle?.isEnded === true || (stops.length > 0 && nextIndex === -1))
   const badge = options.vehicle ?? (isStale ? null : trip?.value) ?? null
 
   const shownFrom = Math.max(0, (nextIndex === -1 ? stops.length : nextIndex) - SHOWN_PASSED_STOPS)
@@ -357,9 +372,12 @@ export const SelectionPanel = <M>(
         index === nextIndex && h.li.class(`panel-bus panel-anchor mode-${badge?.mode ?? ""}`),
         h.li.class(rowClass(isCanceled || stop.isSkipped, index < nextIndex || nextIndex === -1, false)).children(
           h.a
-            .class("panel-row-name")
+            .class("panel-row-name panel-stop-row")
             .attrs({ href: AppRoute.Stop.href({ params: { id: stop.id } }) })
-            .children(stop.name),
+            .children(
+              h.span.class("panel-stop-name").children(stop.name),
+              platformBadge(h, stop.platform)
+            ),
           ...rowTimes(h, stop, isCanceled || stop.isSkipped, (time) => clock.format(time * 1000))
         )
       ]
@@ -368,11 +386,16 @@ export const SelectionPanel = <M>(
   return h.section.class(isStale ? "panel is-stale" : "panel").children(
     h.header.class("panel-header").children(
       h.div.class("panel-vehicle").children(
-        badge !== null && h.span.class(`route-badge mode-${badge.mode}`).children(badge.route),
-        options.vehicle !== null && options.vehicle.speed !== null &&
+        badge !== null && h.span.class(isEnded ? `route-badge mode-${badge.mode} is-ended` : `route-badge mode-${badge.mode}`).children(badge.route),
+        !isEnded && options.vehicle !== null && options.vehicle.speed !== null &&
           h.span.class("panel-speed").children(`${options.vehicle.speed} km/h`)
       ),
-      h.h2.class("panel-trip-title").children(trip?.value?.headsign ?? ""),
+      h.div.class("panel-title").children(
+        h.h2.class("panel-trip-title").children(trip?.value?.headsign ?? ""),
+        isEnded && h.span.class("panel-status").children("Trip ended")
+      ),
+      !isEnded && options.vehicle?.isOffRoute === true &&
+        h.span.class("panel-off-route").attrs({ title: "Not on its route right now", "aria-label": "Not on its route right now" }).children("?"),
       close
     ),
     trip !== null && trip.value === null && h.p.class("panel-empty").children("No timetable"),
@@ -430,7 +453,10 @@ export const AreaSheet = <M>(
             .attrs({ href })
             .children(
               h.span.class("panel-row-name").children(line.headsign),
-              line.stopName !== null && h.span.class("area-row-stop").children(line.stopName)
+              line.stopName !== null && h.span.class("area-row-stop").children(
+                h.span.class("panel-stop-name").children(line.stopName),
+                platformBadge(h, line.stopPlatform)
+              )
             ),
           h.div.class("area-row-times").children(
             first === undefined

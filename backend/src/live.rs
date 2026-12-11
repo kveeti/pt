@@ -8,12 +8,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use wtransport::Connection;
 
-use crate::feeds::Vehicle;
+use crate::feeds::{Vehicle, VehicleStopStatus};
 use crate::gtfs::{Located, Network};
-use crate::realtime::{self, TripUpdate};
+use crate::realtime::{self, TripDescriptor, TripUpdate};
 use crate::tiles;
 use crate::timetable::{LiveTrip, TripIndex};
-use crate::tracker::{Observation, TrackedTrip};
+use crate::tracker::{Observation, StopEvent, StopEventKind, TrackedTrip};
+use crate::trains::{self, Train};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const TRIP_TICKS: u64 = 10;
@@ -27,10 +28,31 @@ const OVERVIEW_FRESH: Duration = Duration::from_secs(5);
 const TRIP_KEEP_SECONDS: i64 = 30 * 60;
 const OVERVIEW_KIND: u8 = 0;
 const DETAIL_KIND: u8 = 1;
+const OFF_ROUTE_METERS: f64 = 100.0;
+const SHOW_BEFORE_START_SECONDS: i64 = 5 * 60;
+const START_WAIT_METERS: f64 = 200.0;
+const EARLY_DEPARTURE_METERS: f64 = 2000.0;
+const ENDED_AFTER_SECONDS: i64 = 2 * 60;
+const HIDE_ENDED_AFTER_SECONDS: i64 = 5 * 60;
+const MAX_TRANSITION_GAP_SECONDS: i64 = 30;
+const METERS_PER_DEGREE: f64 = 111_320.0;
 
 pub enum Input {
     Vehicle(Vehicle),
-    TripUpdates(Vec<TripUpdate>),
+    StopEvent {
+        city: &'static str,
+        trip: TripDescriptor,
+        stop_id: String,
+        kind: StopEventKind,
+        time: i64,
+        infer_skipped: bool,
+    },
+    TripUpdates {
+        city: &'static str,
+        updates: Vec<TripUpdate>,
+    },
+    TrainUpdate(Train),
+    TrainSnapshot(Vec<Train>),
     Join(oneshot::Sender<Joined>),
 }
 
@@ -40,21 +62,32 @@ pub struct Joined {
     trips: Arc<TileTrips>,
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Status {
+    Running,
+    OffRoute,
+    Ended,
+}
+
 #[derive(PartialEq)]
 struct Info {
     mode: String,
     route: String,
     shape: Option<String>,
     trip: Option<String>,
+    status: Status,
 }
 
 struct TrackedVehicle {
     id: String,
     info: Info,
     trip: Option<TripIndex>,
+    stop_state: Option<(TripIndex, u32, VehicleStopStatus, i64)>,
     located: Option<Located>,
     lon: f64,
     lat: f64,
+    speed: Option<f64>,
     time: u64,
     seen_at: Instant,
 }
@@ -110,6 +143,11 @@ struct Live {
 
 impl Live {
     fn see(&mut self, vehicle: Vehicle) {
+        let is_valid_position =
+            (-90.0..=90.0).contains(&vehicle.lat) && (-180.0..=180.0).contains(&vehicle.lon);
+        if !is_valid_position {
+            return;
+        }
         let number = match self.numbers.get(&vehicle.id) {
             Some(number) => *number,
             None => {
@@ -122,29 +160,160 @@ impl Live {
 
         let timetable = &self.network.timetable;
         let trip = vehicle
-            .trip_key
-            .as_deref()
-            .and_then(|key| timetable.trip_for(key, vehicle.time as i64));
+            .trip
+            .as_ref()
+            .and_then(|trip| timetable.find(&vehicle.city, trip, vehicle.time as i64));
+        let route_key = vehicle.trip.as_ref().and_then(|trip| {
+            Some(format!(
+                "{}:route:{}:{}",
+                vehicle.city,
+                trip.route_id.as_deref()?,
+                trip.direction_id?
+            ))
+        });
         let pattern = trip.and_then(|trip| timetable.pattern(trip));
         let located = self.network.locate(
             pattern.map(|pattern| &pattern.shape),
-            &vehicle.route_keys,
+            route_key.as_deref(),
             vehicle.lon,
             vehicle.lat,
-            previous.and_then(|previous| previous.located.as_ref()),
+            previous
+                .filter(|previous| previous.trip == trip)
+                .and_then(|previous| previous.located.as_ref()),
+            vehicle.mode == "train",
         );
-        let distance = located.as_ref().map(|located| located.distance);
+        let now = (vehicle.time as i64).max(Utc::now().timestamp());
         if let Some(trip) = trip {
-            self.tracked.entry(trip).or_default().observe(
-                timetable.stop_times(trip),
+            let stop_times = timetable.stop_times(trip);
+            if let Some(first) = stop_times.first()
+                && now < first.departure()
+            {
+                let is_too_early = first.departure() - now > SHOW_BEFORE_START_SECONDS;
+                let distance_to_start = timetable
+                    .stop_positions(trip)
+                    .next()
+                    .map(|start| meters_between([vehicle.lon, vehicle.lat], start));
+                let is_at_start = distance_to_start.is_some_and(|distance| distance <= START_WAIT_METERS);
+                let is_early_departure = located.is_some()
+                    && distance_to_start.is_some_and(|distance| distance <= EARLY_DEPARTURE_METERS);
+                if is_too_early || (!is_at_start && !is_early_departure) {
+                    self.vehicles.remove(&number);
+                    return;
+                }
+            }
+        }
+        let distance = located.as_ref().map(|located| located.distance);
+        let next_stop_state = trip
+            .zip(vehicle.stop_sequence)
+            .zip(vehicle.stop_status)
+            .map(|((trip, sequence), status)| (trip, sequence, status, vehicle.time as i64));
+        if let Some(trip) = trip {
+            let stop_times = timetable.stop_times(trip);
+            let tracked = self.tracked.entry(trip).or_default();
+            let time = vehicle.time as i64;
+            if let Some((prev_trip, prev_seq, prev_status, prev_time)) =
+                previous.and_then(|previous| previous.stop_state)
+                && prev_trip == trip
+                && time >= prev_time
+                && time - prev_time <= MAX_TRANSITION_GAP_SECONDS
+                && let Some(seq) = vehicle.stop_sequence
+                && let Some(status) = vehicle.stop_status
+            {
+                let prev_pos = stop_times
+                    .iter()
+                    .position(|stop_time| stop_time.sequence == prev_seq);
+                let cur_pos = stop_times
+                    .iter()
+                    .position(|stop_time| stop_time.sequence == seq);
+                if prev_status == VehicleStopStatus::StoppedAt
+                    && (seq != prev_seq || status != VehicleStopStatus::StoppedAt)
+                    && let Some(position) = prev_pos
+                {
+                    tracked.record_event(
+                        stop_times,
+                        StopEvent {
+                            position,
+                            kind: StopEventKind::Departed,
+                            time,
+                        },
+                        false,
+                    );
+                }
+                if let (Some(prev_pos), Some(cur_pos)) = (prev_pos, cur_pos)
+                    && cur_pos == prev_pos + 1
+                    && prev_status != VehicleStopStatus::StoppedAt
+                {
+                    tracked.record_event(
+                        stop_times,
+                        StopEvent {
+                            position: prev_pos,
+                            kind: StopEventKind::Passed,
+                            time,
+                        },
+                        false,
+                    );
+                }
+                if status == VehicleStopStatus::StoppedAt
+                    && (seq != prev_seq || prev_status != VehicleStopStatus::StoppedAt)
+                    && let Some(position) = cur_pos
+                {
+                    tracked.record_event(
+                        stop_times,
+                        StopEvent {
+                            position,
+                            kind: StopEventKind::Arrived,
+                            time,
+                        },
+                        false,
+                    );
+                }
+            }
+            tracked.observe(
+                stop_times,
                 pattern,
                 Observation {
-                    time: vehicle.time as i64,
+                    time,
                     distance,
                     stop_sequence: vehicle.stop_sequence,
+                    is_stopped_at_sequence: vehicle.stop_status
+                        == Some(VehicleStopStatus::StoppedAt),
                 },
             );
         }
+
+        let status = match trip {
+            None => Status::Running,
+            Some(trip) => {
+                let stop_times = timetable.stop_times(trip);
+                let ends_at = self
+                    .tracked
+                    .get(&trip)
+                    .and_then(|tracked| tracked.expected_end(stop_times))
+                    .or(stop_times.last().map(|stop_time| stop_time.arrival()));
+                if ends_at.is_some_and(|ends_at| now > ends_at + HIDE_ENDED_AFTER_SECONDS) {
+                    self.vehicles.remove(&number);
+                    return;
+                }
+                let is_before_start = stop_times
+                    .first()
+                    .is_some_and(|first| now < first.departure());
+                let is_off_route = !is_before_start
+                    && located.is_none()
+                    && pattern
+                        .and_then(|pattern| {
+                            self.network
+                                .offset(&pattern.shape, vehicle.lon, vehicle.lat)
+                        })
+                        .is_some_and(|offset| offset > OFF_ROUTE_METERS);
+                if ends_at.is_some_and(|ends_at| now > ends_at + ENDED_AFTER_SECONDS) {
+                    Status::Ended
+                } else if is_off_route {
+                    Status::OffRoute
+                } else {
+                    Status::Running
+                }
+            }
+        };
 
         let mut detail = Vec::with_capacity(33);
         detail.extend(number.to_le_bytes());
@@ -174,6 +343,7 @@ impl Live {
             route: vehicle.route,
             shape: located.as_ref().map(|located| located.shape.clone()),
             trip: trip.map(|trip| timetable.trip_id(trip).to_string()),
+            status,
         };
         if previous.is_none_or(|previous| previous.info != info) {
             self.infos.push(info_json(number, &vehicle.id, &info));
@@ -184,20 +354,64 @@ impl Live {
                 id: vehicle.id,
                 info,
                 trip,
+                stop_state: next_stop_state,
                 located,
                 lon: vehicle.lon,
                 lat: vehicle.lat,
+                speed: vehicle.speed,
                 time: vehicle.time,
                 seen_at: Instant::now(),
             },
         );
     }
 
-    fn update_trips(&mut self, updates: Vec<TripUpdate>) {
+    fn record_stop_event(
+        &mut self,
+        city: &str,
+        trip: TripDescriptor,
+        stop_id: String,
+        kind: StopEventKind,
+        time: i64,
+        infer_skipped: bool,
+    ) {
+        let timetable = &self.network.timetable;
+        let Some(trip) = timetable.find(city, &trip, time) else {
+            return;
+        };
+        let tracked = self.tracked.entry(trip).or_default();
+        let Some(target) = timetable.stop_index(&format!("{city}:{stop_id}")) else {
+            return;
+        };
+        let start = tracked.last_event_stop().unwrap_or(0);
+        let stop_times = timetable.stop_times(trip);
+        let position = stop_times[start..]
+            .iter()
+            .position(|stop_time| stop_time.stop() == target)
+            .map(|offset| start + offset)
+            .or_else(|| {
+                stop_times
+                    .iter()
+                    .position(|stop_time| stop_time.stop() == target)
+            });
+        let Some(position) = position else {
+            return;
+        };
+        tracked.record_event(
+            stop_times,
+            StopEvent {
+                position,
+                kind,
+                time,
+            },
+            infer_skipped,
+        );
+    }
+
+    fn update_trips(&mut self, city: &str, updates: Vec<TripUpdate>) {
         let now = Utc::now().timestamp();
         for update in updates {
             let Some((trip, is_canceled, predictions)) =
-                realtime::match_trip(&self.network, update, now)
+                realtime::match_trip(&self.network, city, update, now)
             else {
                 continue;
             };
@@ -208,11 +422,30 @@ impl Live {
         }
     }
 
+    fn update_train(&mut self, train: Train) {
+        let Some(matched) = trains::match_train(&self.network, train) else {
+            return;
+        };
+        let now = Utc::now().timestamp();
+        let stop_times = self.network.timetable.stop_times(matched.trip);
+        self.tracked
+            .entry(matched.trip)
+            .or_default()
+            .apply_authoritative_stops(
+                stop_times,
+                matched.is_canceled,
+                &matched.events,
+                matched.predictions,
+                now,
+            );
+    }
+
     fn reset(&mut self, network: Arc<Network>) {
         self.network = network;
         self.tracked.clear();
         for vehicle in self.vehicles.values_mut() {
             vehicle.trip = None;
+            vehicle.stop_state = None;
         }
     }
 
@@ -307,6 +540,10 @@ impl Live {
                         record.extend(((vehicle.lat * 1e7).round() as i32).to_le_bytes());
                         record.extend(((vehicle.lon * 1e7).round() as i32).to_le_bytes());
                         record.extend((vehicle.time as u32).to_le_bytes());
+                        let distance = vehicle.located.as_ref().map(|located| located.distance);
+                        for value in [distance, vehicle.speed] {
+                            record.extend((value.unwrap_or(f64::NAN) as f32).to_le_bytes());
+                        }
                         record
                     }),
             )
@@ -349,7 +586,7 @@ impl Live {
 }
 
 fn info_json(number: u32, id: &str, info: &Info) -> String {
-    serde_json::to_string(&(number, id, &info.mode, &info.route, &info.shape, &info.trip)).unwrap()
+    serde_json::to_string(&(number, id, &info.mode, &info.route, &info.shape, &info.trip, info.status)).unwrap()
 }
 
 fn trips_line<'a>(
@@ -388,6 +625,10 @@ fn tile_of(lon: f64, lat: f64) -> String {
     format!("{TILE_ZOOM}/{x}/{y}")
 }
 
+fn meters_between(a: [f64; 2], b: [f64; 2]) -> f64 {
+    ((a[0] - b[0]) * b[1].to_radians().cos()).hypot(a[1] - b[1]) * METERS_PER_DEGREE
+}
+
 pub async fn run(
     mut network: watch::Receiver<Arc<Network>>,
     mut inputs: mpsc::UnboundedReceiver<Input>,
@@ -409,7 +650,21 @@ pub async fn run(
             _ = interval.tick() => live.advance(),
             Some(input) = inputs.recv() => match input {
                 Input::Vehicle(vehicle) => live.see(vehicle),
-                Input::TripUpdates(updates) => live.update_trips(updates),
+                Input::StopEvent {
+                    city,
+                    trip,
+                    stop_id,
+                    kind,
+                    time,
+                    infer_skipped,
+                } => live.record_stop_event(city, trip, stop_id, kind, time, infer_skipped),
+                Input::TripUpdates { city, updates } => live.update_trips(city, updates),
+                Input::TrainUpdate(train) => live.update_train(train),
+                Input::TrainSnapshot(trains) => {
+                    for train in trains {
+                        live.update_train(train);
+                    }
+                }
                 Input::Join(reply) => {
                     let _ = reply.send(live.join());
                 }

@@ -4,11 +4,8 @@ import { IconLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers"
 import { Mount } from "@effect/ui"
 import { Effect, Queue, Schedule, Schema, Stream } from "effect"
 import maplibregl, { type ExpressionSpecification, type GeoJSONSource } from "maplibre-gl"
-import { MAX_PREDICT_MS, type Motion, planFor, type Report, type Shape, step, toReport } from "./motion.ts"
+import { type Motion, planFor, type Report, type Shape, step, toReport } from "./motion.ts"
 import type { Area, Departure, Line, StopPanel, TripPanel } from "./SelectionPanel.ts"
-
-export const City = Schema.Literals(["hsl", "oulu"])
-export type City = typeof City.Type
 
 export const Mode = Schema.Literals(["bus", "tram", "metro", "train", "ferry"])
 export type Mode = typeof Mode.Type
@@ -17,7 +14,9 @@ export const SelectedVehicle = Schema.Struct({
   id: Schema.String,
   route: Schema.String,
   mode: Schema.String,
-  speed: Schema.NullOr(Schema.Number)
+  speed: Schema.NullOr(Schema.Number),
+  isOffRoute: Schema.Boolean,
+  isEnded: Schema.Boolean
 })
 export type SelectedVehicle = typeof SelectedVehicle.Type
 
@@ -32,9 +31,9 @@ export type MapEvent =
 
 interface Vehicle {
   readonly id: string
-  readonly city: string
   readonly mode: string
   readonly route: string
+  readonly status: VehicleStatus
   readonly lat: number
   readonly lon: number
   readonly time: number
@@ -55,6 +54,7 @@ interface Stop {
   readonly lat: number
   readonly place: string
   readonly platform?: string
+  readonly mode?: Mode
 }
 
 interface Place {
@@ -63,6 +63,7 @@ interface Place {
   readonly lon: number
   readonly lat: number
   readonly isHub: boolean
+  readonly mode?: Mode
 }
 
 interface StopTile {
@@ -82,6 +83,7 @@ interface TileDepartures {
   readonly stops: ReadonlyArray<{
     readonly id: string
     readonly name: string
+    readonly platform?: string
     readonly lon: number
     readonly lat: number
     readonly departures: ReadonlyArray<readonly [number, number, number]>
@@ -93,10 +95,13 @@ interface LiveTrip {
   readonly vehicle: string | null
   readonly isCanceled: boolean
   readonly passedCount: number
-  readonly delays: ReadonlyArray<number | null>
+  readonly arrivals: ReadonlyArray<number | null>
+  readonly departures: ReadonlyArray<number | null>
   readonly skipped: ReadonlyArray<number>
   readonly tiles: ReadonlyArray<string>
 }
+
+type VehicleStatus = "running" | "offRoute" | "ended"
 
 interface VehicleInfo {
   readonly id: string
@@ -104,15 +109,17 @@ interface VehicleInfo {
   readonly route: string
   readonly shape: string | null
   readonly trip: string | null
+  readonly status: VehicleStatus
 }
 
 type LiveMessage =
-  | { readonly vehicles: ReadonlyArray<readonly [number, string, string, string, string | null, string | null]> }
+  | { readonly vehicles: ReadonlyArray<readonly [number, string, string, string, string | null, string | null, VehicleStatus]> }
   | { readonly set: ReadonlyArray<LiveTrip>; readonly removed: ReadonlyArray<string> }
 
 interface SquareStop {
   readonly id: string
   readonly name: string
+  readonly platform?: string
   readonly lon: number
   readonly lat: number
   readonly departures: ReadonlyArray<{ readonly trip: SquareTrip; readonly time: number; readonly position: number }>
@@ -120,6 +127,7 @@ interface SquareStop {
 
 interface StopSchedule {
   readonly name: string
+  readonly platform?: string
   readonly code: string
   readonly position: readonly [number, number] | null
   readonly trips: ReadonlyArray<SquareTrip>
@@ -131,7 +139,14 @@ interface TripSchedule {
   readonly mode: string
   readonly shape: string | null
   readonly headsign: string
-  readonly stops: ReadonlyArray<{ readonly id: string; readonly name: string; readonly time: number; readonly position: readonly [number, number] | null }>
+  readonly stops: ReadonlyArray<{
+    readonly id: string
+    readonly name: string
+    readonly platform?: string
+    readonly arrival: number
+    readonly departure: number
+    readonly position: readonly [number, number] | null
+  }>
 }
 
 interface Circle {
@@ -274,7 +289,10 @@ const METERS_PER_DEGREE = 111_320
 const TILE_SIZE = 512
 const WIDE_MIN_WIDTH = 640
 const SHEET_HEIGHT_RATIO = 0.5
-const STOP_RADIUS = 5
+const STOP_RADIUS = 6.5
+const HUB_RADIUS = 7
+const HUB_CORNER_RADIUS = 3
+const HUB_BORDER_WIDTH = 2
 const FAINT_STOP_RADIUS = 2.5
 const FAINT_STOP_OPACITY = 0.6
 const STOP_FONT_SIZE = 12
@@ -285,6 +303,7 @@ const STOP_TEXT_NUDGE_Y = -0.4
 const STOP_NAME_SIZE = 14
 const STOP_NAME_GAP_PIXELS = 2
 const STOP_BORDER_WIDTH = 1.5
+const DARK_STOP_MODE_MIX = 0.55
 const ROUTE_STOP_BORDER_WIDTH = 3
 const PASSED_STOP_BORDER_WIDTH = 2
 type Color = [number, number, number]
@@ -417,7 +436,20 @@ const MODE_COLORS: Record<string, [number, number, number]> = {
   train: [140, 71, 153],
   ferry: [0, 185, 228]
 }
+const LIGHT_STOP_MODE_COLORS: Record<string, Color> = {
+  bus: [35, 146, 222],
+  tram: [34, 174, 121],
+  metro: [248, 126, 68],
+  train: [166, 102, 178],
+  ferry: [42, 198, 234]
+}
 const OTHER_COLOR: [number, number, number] = [102, 102, 102]
+const ENDED_COLOR: [number, number, number] = [170, 170, 170]
+const mixColor = (a: Color, b: Color, amount: number): Color => [
+  Math.round(a[0] + (b[0] - a[0]) * amount),
+  Math.round(a[1] + (b[1] - a[1]) * amount),
+  Math.round(a[2] + (b[2] - a[2]) * amount)
+]
 
 const speedKmh = (vehicle: Vehicle) =>
   vehicle.speed === null ? null : Math.round(vehicle.speed * KMH_PER_METERS_PER_SECOND)
@@ -438,9 +470,9 @@ const decodeDatagram = (bytes: Uint8Array, infos: ReadonlyMap<number, VehicleInf
     const info = infos.get(view.getUint32(offset, true))
     const identity = info === undefined ? undefined : {
       id: info.id,
-      city: info.id.slice(0, info.id.indexOf(":")),
       mode: info.mode,
       route: info.route,
+      status: info.status,
       shape: info.shape
     }
     if (isDetail) {
@@ -471,17 +503,18 @@ const decodeDatagram = (bytes: Uint8Array, infos: ReadonlyMap<number, VehicleInf
       const lon = view.getInt32(offset + 8, true) / 1e7
       const time = view.getUint32(offset + 12, true)
       offset += 16
+      const distance = readNumber()
+      const speed = readNumber()
       if (identity === undefined) continue
       vehicles.push({
         ...identity,
         lat,
         lon,
         time,
-        speed: null,
+        speed,
         heading: null,
         acceleration: null,
-        shape: null,
-        distance: null,
+        distance,
         isDoorOpen: null,
         isAtStop: null
       })
@@ -611,7 +644,6 @@ export const ShowVehicles = Mount.makeStream(
   "ShowVehicles",
   {
     args: {
-      cities: Schema.Array(City),
       modes: Schema.Array(Mode),
       selectedId: Schema.NullOr(Schema.String),
       labeledIds: Schema.Array(Schema.String),
@@ -941,8 +973,10 @@ export const ShowVehicles = Mount.makeStream(
               .then((response) => response.json() as Promise<StopTile>)
               .then(({ stops, places }) => {
                 const placeNames = new Map(places.map((place) => [place.id, place.name]))
-                for (const { id, name, lon, lat, isHub } of places) {
-                  if (isHub && !hubStops.has(id)) hubStops.set(id, trackStop({ id, name, code: "", lon, lat, place: id }, name, ""))
+                for (const { id, name, lon, lat, isHub, mode } of places) {
+                  if (isHub && !hubStops.has(id)) {
+                    hubStops.set(id, trackStop({ id, name, code: "", lon, lat, place: id, ...(mode === undefined ? {} : { mode }) }, name, ""))
+                  }
                 }
                 for (const stop of stops) {
                   if (!trackedStops.has(stop.id)) trackedStops.set(stop.id, trackStop(stop, placeNames.get(stop.place) ?? stop.name, stop.platform ?? ""))
@@ -1007,8 +1041,7 @@ export const ShowVehicles = Mount.makeStream(
         const area = shownArea
         if (area === null || !filters.isShowingArea) return
         const now = Date.now() / 1000
-        const isTripShown = (trip: SquareTrip) =>
-          filters.cities.includes(trip.id.slice(0, trip.id.indexOf(":")) as City) && filters.modes.includes(trip.mode as Mode)
+        const isTripShown = (trip: SquareTrip) => filters.modes.includes(trip.mode as Mode)
         const nearby = areaTiles(area)
           .flatMap((key) => departureChunks.get(key)?.stops ?? [])
           .map((stop) => ({ stop, distance: metersBetween(stop, area) }))
@@ -1020,7 +1053,7 @@ export const ShowVehicles = Mount.makeStream(
             if (!isTripShown(trip)) return []
             const live = liveTrips.get(trip.id)
             if (live !== undefined && position < live.passedCount) return []
-            const delay = live === undefined ? null : live.delays[position] ?? null
+            const delay = live === undefined ? null : live.departures[position] ?? live.arrivals[position] ?? null
             const liveTime = delay === null ? null : time + delay * 60
             const isUpcoming = liveTime === null ? time >= now - RECENT_SECONDS : liveTime >= now - LIVE_RECENT_SECONDS
             if (!isUpcoming) return []
@@ -1046,6 +1079,7 @@ export const ShowVehicles = Mount.makeStream(
                 headsign: departure.headsign,
                 stop: stop.id,
                 stopName: stop.name,
+                stopPlatform: stop.platform ?? null,
                 departures: [departure],
                 leaving: []
               })
@@ -1073,6 +1107,7 @@ export const ShowVehicles = Mount.makeStream(
               headsign: trip.headsign,
               stop: null,
               stopName: null,
+              stopPlatform: null,
               departures: [],
               leaving: [id]
             })
@@ -1126,7 +1161,7 @@ export const ShowVehicles = Mount.makeStream(
         const departures: Array<typeof Departure.Type> = [...late, ...upcoming].flatMap(([slot, time, position]) => {
           const trip = stop.trips[slot]!
           const live = liveTrips.get(trip.id)
-          const delay = live?.delays[position] ?? null
+          const delay = live?.departures[position] ?? live?.arrivals[position] ?? null
           const liveTime = delay === null ? null : time + delay * 60
           const isPassed = (live !== undefined && position < live.passedCount) ||
             (liveTime !== null && liveTime < now - LIVE_RECENT_SECONDS)
@@ -1149,7 +1184,12 @@ export const ShowVehicles = Mount.makeStream(
           _tag: "ChangedStopPanel",
           panel: {
             key,
-            value: { name: stop.name, code: stop.code, departures: departures.slice(0, passedCount + DEPARTURE_COUNT) },
+            value: {
+              name: stop.name,
+              platform: stop.platform ?? null,
+              code: stop.code,
+              departures: departures.slice(0, passedCount + DEPARTURE_COUNT)
+            },
             now: Date.now()
           }
         })
@@ -1175,10 +1215,18 @@ export const ShowVehicles = Mount.makeStream(
               vehicle: live?.vehicle ?? null,
               isCanceled: live?.isCanceled ?? false,
               stops: schedule.stops.map((stop, position) => {
-                const delay = live?.delays[position] ?? null
+                const arrivalDelay = live?.arrivals[position] ?? null
+                const departureDelay = live?.departures[position] ?? null
+                const liveArrival = arrivalDelay === null ? null : stop.arrival + arrivalDelay * 60
+                const liveDeparture = departureDelay === null ? null : stop.departure + departureDelay * 60
+                const isLast = position === schedule.stops.length - 1
                 return {
                   ...stop,
-                  liveTime: delay === null ? null : stop.time + delay * 60,
+                  platform: stop.platform ?? null,
+                  liveArrival,
+                  liveDeparture,
+                  time: isLast ? stop.arrival : stop.departure,
+                  liveTime: isLast ? liveArrival ?? liveDeparture : liveDeparture ?? liveArrival,
                   isPassed: live !== undefined && position < live.passedCount,
                   isSkipped: live?.skipped.includes(position) ?? false
                 }
@@ -1247,10 +1295,13 @@ export const ShowVehicles = Mount.makeStream(
       let shownVehicle: SelectedVehicle | null = null
       const showSelected = (vehicle: Vehicle) => {
         const speed = speedKmh(vehicle)
+        const isOffRoute = vehicle.status === "offRoute"
+        const isEnded = vehicle.status === "ended"
         const isShown = shownVehicle?.id === vehicle.id && shownVehicle.route === vehicle.route &&
-          shownVehicle.mode === vehicle.mode && shownVehicle.speed === speed
+          shownVehicle.mode === vehicle.mode && shownVehicle.speed === speed &&
+          shownVehicle.isOffRoute === isOffRoute && shownVehicle.isEnded === isEnded
         if (isShown) return
-        shownVehicle = { id: vehicle.id, route: vehicle.route, mode: vehicle.mode, speed }
+        shownVehicle = { id: vehicle.id, route: vehicle.route, mode: vehicle.mode, speed, isOffRoute, isEnded }
         Queue.offerUnsafe(queue, { _tag: "ChangedVehicle", vehicle: shownVehicle })
       }
 
@@ -1285,7 +1336,7 @@ export const ShowVehicles = Mount.makeStream(
             moveToLocation()
           }
           const isAreaChanging = latest.isShowingArea && (
-            !filters.isShowingArea || latest.cities.join() !== filters.cities.join() || latest.modes.join() !== filters.modes.join()
+            !filters.isShowingArea || latest.modes.join() !== filters.modes.join()
           )
           const isPanelChanging = latest.panel?.key !== filters.panel?.key
           filters = latest
@@ -1344,8 +1395,8 @@ export const ShowVehicles = Mount.makeStream(
               Effect.sync(() => {
                 const message = JSON.parse(line) as LiveMessage
                 if ("vehicles" in message) {
-                  for (const [number, id, mode, route, shape, trip] of message.vehicles) {
-                    vehicleInfos.set(number, { id, mode, route, shape, trip })
+                  for (const [number, id, mode, route, shape, trip, status] of message.vehicles) {
+                    vehicleInfos.set(number, { id, mode, route, shape, trip, status })
                   }
                   isLiveLoaded = true
                   updateWanted()
@@ -1383,7 +1434,7 @@ export const ShowVehicles = Mount.makeStream(
 
             if (vehicle.id === filters.selectedId) showSelected(vehicle)
 
-            if (vehicle.shape !== null && !shapes.has(vehicle.shape)) {
+            if (isDetail && vehicle.shape !== null && !shapes.has(vehicle.shape)) {
               shapes.set(vehicle.shape, null)
               missingShapes.push(vehicle.shape)
             }
@@ -1433,6 +1484,7 @@ export const ShowVehicles = Mount.makeStream(
       const shapeOf = (report: Report) => report.shape === null ? null : shapes.get(report.shape) ?? null
       let drawnStops: Array<Stop> = []
       let drawnDots: Array<Stop> = []
+      let drawnHubs: Array<Stop> = []
       let drawnLabels: Array<Stop> = []
       let drawnRoute: Shape | null = null
       let routeColor = OTHER_COLOR
@@ -1445,6 +1497,7 @@ export const ShowVehicles = Mount.makeStream(
       let circleData: ReadonlyArray<Marker> = []
       let stopData: ReadonlyArray<StopMarker> = []
       let dotData: ReadonlyArray<StopMarker> = []
+      let hubData: ReadonlyArray<StopMarker> = []
       let labelData: ReadonlyArray<StopLabel> = []
       let frameNumber = 0
       let fadeVersion = 0
@@ -1476,11 +1529,22 @@ export const ShowVehicles = Mount.makeStream(
           Queue.offerUnsafe(queue, { _tag: "TappedVehicle", id: vehicle.id })
           return
         }
-        const pickedStop = overlay.pickObject({ x, y, radius: TAP_RADIUS_PIXELS, layerIds: ["stop-markers", "stop-dots", "stop-names"] })
+        const pickedStop = overlay.pickObject({
+          x,
+          y,
+          radius: TAP_RADIUS_PIXELS,
+          layerIds: ["stop-markers", "stop-dots", "hub-dots", "stop-names"]
+        })
         const pickedLayer = pickedStop?.layer?.id
         const stop = pickedStop === null
           ? undefined
-          : (pickedLayer === "stop-dots" ? drawnDots : pickedLayer === "stop-names" ? drawnLabels : drawnStops)[pickedStop.index]
+          : (pickedLayer === "stop-dots"
+            ? drawnDots
+            : pickedLayer === "hub-dots"
+            ? drawnHubs
+            : pickedLayer === "stop-names"
+            ? drawnLabels
+            : drawnStops)[pickedStop.index]
         if (stop !== undefined) {
           if (hubStops.has(stop.id)) {
             map.easeTo({ center: [stop.lon, stop.lat], zoom: HUB_MIN_ZOOM })
@@ -1546,8 +1610,8 @@ export const ShowVehicles = Mount.makeStream(
             }
 
             const { report, motion } = tracked
-            const { city, mode, route } = tracked.vehicle
-            const isFilteredOut = !filters.cities.includes(city as City) || !filters.modes.includes(mode as Mode)
+            const { mode, route } = tracked.vehicle
+            const isFilteredOut = !filters.modes.includes(mode as Mode)
             const isFollowed = id === filters.selectedId || id === filters.focusId
             const isNearScreen = report.lon >= bounds.getWest() - lonMargin &&
               report.lon <= bounds.getEast() + lonMargin &&
@@ -1560,7 +1624,7 @@ export const ShowVehicles = Mount.makeStream(
 
             const shape = shapeOf(report)
             const plan = planFor(report)
-            const predictMs = Math.min(MAX_PREDICT_MS, Math.max(0, now - tracked.clockOffset - report.time))
+            const predictMs = Math.min(report.maxPredictMs, Math.max(0, now - tracked.clockOffset - report.time))
             step(motion, report, shape, plan, { predictMs, frameSeconds, isResuming: isResuming || tracked.isAway })
             const ringTarget = plan.kind === "stopped" && plan.isAtStop ? 1 : 0
             tracked.ring = tracked.isAway
@@ -1658,6 +1722,7 @@ export const ShowVehicles = Mount.makeStream(
               if (!isShown || !bounds.contains([lon, lat])) continue
               const text = isShowingStopCodes ? tracked.platform : ""
               const isDot = text === ""
+              const dotRadius = hubStops.has(id) ? HUB_RADIUS : STOP_RADIUS
               const point = map.project([lon, lat])
               stopPlacements.push({
                 kind: "stop",
@@ -1666,8 +1731,8 @@ export const ShowVehicles = Mount.makeStream(
                 text,
                 x: point.x,
                 y: point.y,
-                halfWidth: isDot ? STOP_RADIUS : Math.max(stopHalfHeight, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + stopPadding[0]),
-                halfHeight: isDot ? STOP_RADIUS : stopHalfHeight
+                halfWidth: isDot ? dotRadius : Math.max(stopHalfHeight, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + stopPadding[0]),
+                halfHeight: isDot ? dotRadius : stopHalfHeight
               })
             }
           }
@@ -1686,6 +1751,8 @@ export const ShowVehicles = Mount.makeStream(
           const drawnStopList: Array<Stop> = []
           const dotMarkers: Array<StopMarker> = []
           const drawnDotList: Array<Stop> = []
+          const hubMarkers: Array<StopMarker> = []
+          const drawnHubList: Array<Stop> = []
           const stopLabels: Array<StopLabel> = []
           const labelBoxes: Array<{ left: number; right: number; top: number; bottom: number }> = []
           const placeBoxes = new Map<string, Array<{ stop: Stop; name: string; x: number; y: number; left: number; right: number; top: number; bottom: number }>>()
@@ -1698,6 +1765,11 @@ export const ShowVehicles = Mount.makeStream(
                 const isSelected = stop.id === filters.selectedId
                 const isOnRoute = routeStops.has(stop.id)
                 const isPassed = passedStops.has(stop.id)
+                const isHub = hubStops.has(stop.id)
+                const mode = stop.mode ?? "bus"
+                const modeBorder = darkScheme.matches
+                  ? (MODE_COLORS[mode] === undefined ? stopColors.border : mixColor(stopColors.border, MODE_COLORS[mode], DARK_STOP_MODE_MIX))
+                  : (LIGHT_STOP_MODE_COLORS[mode] ?? stopColors.border)
                 const stopMarker: StopMarker = {
                   key: `${stop.id} ${placement.text}`,
                   text: placement.text,
@@ -1705,10 +1777,13 @@ export const ShowVehicles = Mount.makeStream(
                   offset: [offset[0], offset[1]],
                   textColor: isSelected ? stopColors.selectedText : stopColors.text,
                   fillColor: isSelected ? stopColors.selectedFill : stopColors.fill,
-                  borderColor: isSelected ? stopColors.selectedBorder : isOnRoute ? routeColor : isPassed ? stopColors.passed : stopColors.border,
-                  borderWidth: isOnRoute ? ROUTE_STOP_BORDER_WIDTH : isPassed ? PASSED_STOP_BORDER_WIDTH : STOP_BORDER_WIDTH
+                  borderColor: isSelected ? stopColors.selectedBorder : isOnRoute ? routeColor : isPassed ? stopColors.passed : modeBorder,
+                  borderWidth: isOnRoute ? ROUTE_STOP_BORDER_WIDTH : isPassed ? PASSED_STOP_BORDER_WIDTH : isHub ? HUB_BORDER_WIDTH : STOP_BORDER_WIDTH
                 }
-                if (placement.text === "") {
+                if (isHub) {
+                  hubMarkers.push(stopMarker)
+                  drawnHubList.push(stop)
+                } else if (placement.text === "") {
                   dotMarkers.push(stopMarker)
                   drawnDotList.push(stop)
                 } else {
@@ -1726,7 +1801,7 @@ export const ShowVehicles = Mount.makeStream(
                 key: `${tracked.vehicle.id} ${placement.text}`,
                 text: placement.text,
                 position: [lon, lat],
-                color: MODE_COLORS[tracked.vehicle.mode] ?? OTHER_COLOR,
+                color: tracked.vehicle.status === "ended" ? ENDED_COLOR : MODE_COLORS[tracked.vehicle.mode] ?? OTHER_COLOR,
                 ringWidth: RING_WIDTH + (AT_STOP_RING_WIDTH - RING_WIDTH) * tracked.ring,
                 offset: [tracked.offset[0], tracked.offset[1]],
                 opacity: 1 - (1 - tracked.shown) ** 3
@@ -1799,6 +1874,7 @@ export const ShowVehicles = Mount.makeStream(
 
           drawnStops = drawnStopList
           drawnDots = drawnDotList
+          drawnHubs = drawnHubList
           drawnLabels = stopLabels.map(({ stop }) => stop)
           if (isFading || wasFading) fadeVersion++
           wasFading = isFading
@@ -1806,8 +1882,9 @@ export const ShowVehicles = Mount.makeStream(
           circleData = isSameKeys(circleData, circleMarkers) ? circleData : circleMarkers
           stopData = isSameKeys(stopData, stopMarkers) ? stopData : stopMarkers
           dotData = isSameKeys(dotData, dotMarkers) ? dotData : dotMarkers
+          hubData = isSameKeys(hubData, hubMarkers) ? hubData : hubMarkers
           labelData = isSameKeys(labelData, stopLabels) ? labelData : stopLabels
-          const nextStopOffsets = [...stopMarkers, ...dotMarkers, ...stopLabels].map(({ offset }) => offset)
+          const nextStopOffsets = [...stopMarkers, ...dotMarkers, ...hubMarkers, ...stopLabels].map(({ offset }) => offset)
           const isSameStopOffsets = stopOffsets.length === nextStopOffsets.length &&
             stopOffsets.every((offset, index) => offset[0] === nextStopOffsets[index]![0] && offset[1] === nextStopOffsets[index]![1])
           if (!isSameStopOffsets) stopOffsetVersion++
@@ -1876,9 +1953,10 @@ export const ShowVehicles = Mount.makeStream(
                 data: dotData,
                 opacity: isShowingStopCodes ? stopsOpacity : 1,
                 parameters: ON_TOP,
+                billboard: true,
                 pickable: true,
                 getPosition: (_, { index }) => dotMarkers[index]!.position,
-                getPixelOffset: (_, { index }) => dotMarkers[index]!.offset,
+                getPixelOffset: (_, { index }) => [dotMarkers[index]!.offset[0], -dotMarkers[index]!.offset[1]],
                 getRadius: (_, { index }) => STOP_RADIUS - dotMarkers[index]!.borderWidth / 2,
                 radiusUnits: "pixels",
                 stroked: true,
@@ -1892,6 +1970,29 @@ export const ShowVehicles = Mount.makeStream(
                   getFillColor: stopStyle,
                   getLineColor: stopStyle,
                   getLineWidth: stopStyle
+                }
+              }),
+              new TextLayer<StopMarker>({
+                id: "hub-dots",
+                data: hubData,
+                opacity: stopsOpacity,
+                parameters: ON_TOP,
+                pickable: true,
+                getPosition: (_, { index }) => hubMarkers[index]!.position,
+                getPixelOffset: (_, { index }) => hubMarkers[index]!.offset,
+                getText: () => "",
+                getSize: 0,
+                background: true,
+                backgroundBorderRadius: HUB_CORNER_RADIUS,
+                backgroundPadding: [HUB_RADIUS, HUB_RADIUS],
+                getBackgroundColor: (_, { index }) => hubMarkers[index]!.fillColor,
+                getBorderColor: (_, { index }) => hubMarkers[index]!.borderColor,
+                getBorderWidth: (_, { index }) => hubMarkers[index]!.borderWidth,
+                updateTriggers: {
+                  getPixelOffset: stopOffsetVersion,
+                  getBackgroundColor: stopStyle,
+                  getBorderColor: stopStyle,
+                  getBorderWidth: stopStyle
                 }
               }),
               new TextLayer<StopMarker>({
@@ -1959,9 +2060,10 @@ export const ShowVehicles = Mount.makeStream(
                 id: "vehicle-circles",
                 data: circleData,
                 parameters: ON_TOP,
+                billboard: true,
                 pickable: true,
                 getPosition: (_, { index }) => circleMarkers[index]!.position,
-                getPixelOffset: (_, { index }) => circleMarkers[index]!.offset,
+                getPixelOffset: (_, { index }) => [circleMarkers[index]!.offset[0], -circleMarkers[index]!.offset[1]],
                 getRadius: (_, { index }) => {
                   const marker = circleMarkers[index]!
                   return (MARKER_RADIUS - marker.ringWidth / 2) * (APPEAR_SCALE + (1 - APPEAR_SCALE) * marker.opacity)
