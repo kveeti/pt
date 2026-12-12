@@ -3,11 +3,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::Context;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::prepared::Prepared;
 use crate::tiles::{self, Tiles};
 use crate::timetable::{Mode, StopIndex, Timetable};
 
@@ -201,7 +199,7 @@ pub struct Located {
 pub struct Network {
     pub timetable: Timetable,
     pub tiles: Tiles,
-    pub prepared_shapes: HashMap<String, Prepared>,
+    pub delta_shapes: HashMap<String, Vec<u8>>,
     pub fresh_until: i64,
     shapes: HashMap<String, Shape>,
     candidates: HashMap<String, Vec<String>>,
@@ -238,8 +236,21 @@ impl Shape {
         points.sort_by_key(|point| point.shape_pt_sequence);
         let coordinates: Vec<[f64; 2]> = points
             .iter()
+            .filter(|point| {
+                point.shape_pt_lon.is_finite()
+                    && point.shape_pt_lat.is_finite()
+                    && (-180.0..=180.0).contains(&point.shape_pt_lon)
+                    && (-90.0..=90.0).contains(&point.shape_pt_lat)
+            })
             .map(|point| [point.shape_pt_lon, point.shape_pt_lat])
             .collect();
+
+        if coordinates.is_empty() {
+            return Shape {
+                coordinates,
+                distances: Vec::new(),
+            };
+        }
 
         let mut distances = vec![0.0];
         let mut total = 0.0;
@@ -257,13 +268,18 @@ impl Shape {
         }
     }
 
-    fn bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(4 + self.distances.len() * 12);
-        bytes.extend((self.distances.len() as u32).to_le_bytes());
-        for ([lon, lat], distance) in self.coordinates.iter().zip(&self.distances) {
-            bytes.extend(((lon * 1e6).round() as i32).to_le_bytes());
-            bytes.extend(((lat * 1e6).round() as i32).to_le_bytes());
-            bytes.extend((*distance as f32).to_le_bytes());
+    fn delta_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(8 + self.coordinates.len() * 4);
+        write_varint(&mut bytes, self.coordinates.len() as u64);
+        let mut prev_lon: i64 = 0;
+        let mut prev_lat: i64 = 0;
+        for &[lon, lat] in &self.coordinates {
+            let q_lon = (lon * 1e6).round() as i64;
+            let q_lat = (lat * 1e6).round() as i64;
+            write_varint(&mut bytes, zigzag_i64(q_lon - prev_lon));
+            write_varint(&mut bytes, zigzag_i64(q_lat - prev_lat));
+            prev_lon = q_lon;
+            prev_lat = q_lat;
         }
         bytes
     }
@@ -293,6 +309,7 @@ impl Shape {
     }
 
     pub fn place(&self, points: &[[f64; 2]]) -> Vec<f64> {
+        const PLACE_JUMP_COST: f64 = 0.02;
         let segments = self.coordinates.len().saturating_sub(1);
         let mut start = 0;
         let mut previous = 0.0;
@@ -303,14 +320,15 @@ impl Shape {
                 let mut best: Option<(f64, usize, f64)> = None;
                 for index in start..segments {
                     let is_past_best = best.is_some_and(|(best_score, _, _)| {
-                        (self.distances[index] - previous) * JUMP_COST > best_score
+                        (self.distances[index] - previous) * PLACE_JUMP_COST > best_score
                     });
                     if is_past_best {
                         break;
                     }
                     let (offset, distance) = self.closest(index, lon, lat);
                     let distance = distance.max(previous);
-                    let score = offset + (distance - previous) * JUMP_COST;
+                    let score =
+                        offset * (1.0 + offset * 0.05) + (distance - previous) * PLACE_JUMP_COST;
                     if best.is_none_or(|(best_score, _, _)| score < best_score) {
                         best = Some((score, index, distance));
                     }
@@ -367,16 +385,16 @@ impl Network {
                 eprintln!("{}: no timetable", source.id);
                 continue;
             }
-            network
-                .load(source, today, &mut national_stops)
-                .with_context(|| format!("loading {}", source.id))?;
+            if let Err(error) = network.load(source, today, &mut national_stops) {
+                eprintln!("loading {}: {error:#}", source.id);
+            }
         }
         let places = network.group_places();
         network.tiles = tiles::build(&network.timetable.stops, &places);
-        network.prepared_shapes = network
+        network.delta_shapes = network
             .shapes
             .iter()
-            .map(|(key, shape)| (key.clone(), Prepared::binary(shape.bytes())))
+            .map(|(key, shape)| (key.clone(), shape.delta_bytes()))
             .collect();
         network.fresh_until = fresh_until;
         Ok(network)
@@ -392,17 +410,20 @@ impl Network {
         let mut archive = zip::ZipArchive::new(File::open(source.gtfs_path())?)?;
 
         let mut points: HashMap<String, Vec<ShapePoint>> = HashMap::new();
-        for point in
-            read_csv(archive.by_name("shapes.txt")?).deserialize::<ShapePoint>()
-        {
-            let point = point?;
-            points
-                .entry(format!("{city}:{}", point.shape_id))
-                .or_default()
-                .push(point);
+        if let Ok(shapes_file) = archive.by_name("shapes.txt") {
+            for point in read_csv(shapes_file).deserialize::<ShapePoint>() {
+                let point = point?;
+                points
+                    .entry(format!("{city}:{}", point.shape_id))
+                    .or_default()
+                    .push(point);
+            }
         }
         for (key, points) in points {
-            self.shapes.insert(key, Shape::new(points));
+            let shape = Shape::new(points);
+            if !shape.coordinates.is_empty() {
+                self.shapes.insert(key, shape);
+            }
         }
 
         let candidates = &mut self.candidates;
@@ -515,14 +536,20 @@ impl Network {
                 .map(|&member| stops[member].mode)
                 .max_by_key(|mode| mode.priority())
                 .unwrap_or(Mode::Bus);
+            let is_hub = parent.is_some() || members.len() >= 5;
+            let place_id = parent.clone().unwrap_or_else(|| {
+                if is_hub {
+                    format!("hub:{}", stops[members[0]].id)
+                } else {
+                    stops[members[0]].id.clone()
+                }
+            });
             places.push(Place {
-                id: parent
-                    .clone()
-                    .unwrap_or_else(|| stops[members[0]].id.clone()),
+                id: place_id,
                 name: most_common.0.to_string(),
                 lon: members.iter().map(|&member| stops[member].lon).sum::<f64>() / count,
                 lat: members.iter().map(|&member| stops[member].lat).sum::<f64>() / count,
-                is_hub: parent.is_some(),
+                is_hub,
                 mode,
             });
             let id = &places.last().unwrap().id;
@@ -576,11 +603,18 @@ impl Network {
                     distance + WINDOW_AHEAD_METERS,
                 )
             });
-            let Some((offset, distance)) = window
-                .and_then(|window| shape.project(lon, lat, Some(window), previous_distance))
-                .filter(|(offset, _)| *offset <= max_offset)
-                .or_else(|| shape.project(lon, lat, None, None))
-            else {
+            let Some((offset, distance)) = (match window {
+                Some(window) => shape
+                    .project(lon, lat, Some(window), previous_distance)
+                    .filter(|(offset, _)| *offset <= max_offset)
+                    .or_else(|| {
+                        trip_shape
+                            .is_none()
+                            .then(|| shape.project(lon, lat, None, None))
+                            .flatten()
+                    }),
+                None => shape.project(lon, lat, None, None),
+            }) else {
                 continue;
             };
             let score = if previous_distance.is_some() {
@@ -657,9 +691,66 @@ fn meters_between(a: &Stop, b: &Stop) -> f64 {
     meters_between_coords(a.lon, a.lat, b.lon, b.lat)
 }
 
+fn zigzag_i64(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_varint(bytes: &[u8], offset: &mut usize) -> u64 {
+        let mut result = 0u64;
+        let mut shift = 0;
+        loop {
+            let b = bytes[*offset];
+            *offset += 1;
+            result |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+        }
+    }
+
+    fn unzigzag(value: u64) -> i32 {
+        let v = value as u32;
+        ((v >> 1) as i32) ^ -((v & 1) as i32)
+    }
+
+    #[test]
+    fn delta_bytes_round_trips_coordinates() {
+        let shape = Shape {
+            coordinates: vec![
+                [24.941234, 60.171234],
+                [24.941500, 60.171100],
+                [24.940900, 60.170500],
+            ],
+            distances: vec![0.0, 20.0, 95.0],
+        };
+        let encoded = shape.delta_bytes();
+        assert!(encoded.len() < 4 + shape.coordinates.len() * 12);
+        let mut offset = 0;
+        let count = read_varint(&encoded, &mut offset) as usize;
+        assert_eq!(count, 3);
+        let mut lon = 0i32;
+        let mut lat = 0i32;
+        for expected in &shape.coordinates {
+            lon += unzigzag(read_varint(&encoded, &mut offset));
+            lat += unzigzag(read_varint(&encoded, &mut offset));
+            assert!((lon as f64 / 1e6 - expected[0]).abs() < 1e-6);
+            assert!((lat as f64 / 1e6 - expected[1]).abs() < 1e-6);
+        }
+        assert_eq!(offset, encoded.len());
+    }
 
     #[test]
     fn splits_explicit_sides_and_parens() {

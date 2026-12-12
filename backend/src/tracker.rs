@@ -34,6 +34,7 @@ pub struct TrackedTrip {
     passed_count: usize,
     records: Vec<StopRecord>,
     last_event_stop: Option<usize>,
+    last_event_time: Option<i64>,
     estimate: Option<i64>,
     sighting: Option<(f64, i64)>,
     seen_at: Option<i64>,
@@ -65,6 +66,18 @@ impl TrackedTrip {
         self.last_event_stop
     }
 
+    pub fn passed_count(&self) -> usize {
+        self.passed_count
+    }
+
+    pub fn is_authoritative_stops(&self) -> bool {
+        self.is_authoritative_stops
+    }
+
+    pub fn has_ended(&self, stop_times: &[StopTime]) -> bool {
+        !stop_times.is_empty() && self.passed_count >= stop_times.len()
+    }
+
     pub fn record_event(
         &mut self,
         stop_times: &[StopTime],
@@ -75,6 +88,8 @@ impl TrackedTrip {
             return;
         }
         self.records.resize(stop_times.len(), StopRecord::default());
+        let prev_last_time = self.last_event_time;
+        let prev_last_stop = self.last_event_stop;
         self.updated_at = self.updated_at.max(event.time);
 
         if infer_skipped
@@ -94,8 +109,11 @@ impl TrackedTrip {
         }
 
         let record = &mut self.records[event.position];
+        let had_departure = record.departure.is_some();
         record.is_actual = true;
         record.is_skipped = false;
+        let is_latest_estimate = prev_last_time.is_none_or(|previous| event.time >= previous)
+            && prev_last_stop.is_none_or(|previous| event.position >= previous);
         match event.kind {
             StopEventKind::Arrived => {
                 record.arrival = Some(event.time);
@@ -104,12 +122,16 @@ impl TrackedTrip {
                 } else {
                     self.passed_count = self.passed_count.max(event.position);
                 }
-                self.estimate = Some(event.time - stop_times[event.position].arrival());
+                if is_latest_estimate && !had_departure {
+                    self.estimate = Some(event.time - stop_times[event.position].arrival());
+                }
             }
             StopEventKind::Departed => {
                 record.departure = Some(event.time);
                 self.passed_count = self.passed_count.max(event.position + 1);
-                self.estimate = Some(event.time - stop_times[event.position].departure());
+                if is_latest_estimate {
+                    self.estimate = Some(event.time - stop_times[event.position].departure());
+                }
             }
             StopEventKind::Passed => {
                 record.departure = Some(event.time);
@@ -117,13 +139,19 @@ impl TrackedTrip {
                     record.arrival = Some(event.time);
                 }
                 self.passed_count = self.passed_count.max(event.position + 1);
-                self.estimate = Some(event.time - stop_times[event.position].departure());
+                if is_latest_estimate {
+                    self.estimate = Some(event.time - stop_times[event.position].departure());
+                }
             }
         }
 
         self.last_event_stop = Some(
             self.last_event_stop
                 .map_or(event.position, |previous| previous.max(event.position)),
+        );
+        self.last_event_time = Some(
+            self.last_event_time
+                .map_or(event.time, |previous| previous.max(event.time)),
         );
     }
 
@@ -139,14 +167,12 @@ impl TrackedTrip {
         self.is_authoritative_stops = true;
         self.predictions = predictions;
         self.updated_at = self.updated_at.max(now);
+        self.records.clear();
         self.records.resize(stop_times.len(), StopRecord::default());
         self.passed_count = 0;
         self.last_event_stop = None;
-        for record in &mut self.records {
-            if !record.is_actual {
-                *record = StopRecord::default();
-            }
-        }
+        self.last_event_time = None;
+        self.estimate = None;
         for &event in events {
             self.record_event(stop_times, event, false);
         }
@@ -175,35 +201,44 @@ impl TrackedTrip {
         });
 
         let distance = pattern
-            .zip(observation.distance)
+            .zip(observation.distance.filter(|d| d.is_finite()))
             .map(|(pattern, distance)| {
                 let (from_distance, from_time) = self.sighting.unwrap_or((distance, time));
                 let distance = distance.max(from_distance);
                 if !self.is_authoritative_stops {
-                    while let Some(stop_distance) = pattern.distances.get(self.passed_count) {
+                    while let Some(&stop_distance) = pattern.distances.get(self.passed_count) {
                         let is_last = self.passed_count + 1 == stop_times.len();
                         let pass_distance = if is_last {
                             (stop_distance - PASS_MARGIN_METERS).max(0.0)
                         } else {
                             stop_distance + PASS_MARGIN_METERS
                         };
-                        let is_waiting_at_start =
-                            self.passed_count == 0 && time < stop_times[0].departure();
-                        let is_stopped_here = observation.is_stopped_at_sequence
+                        let is_waiting_at_start = self.passed_count == 0
+                            && time < stop_times[0].departure()
+                            && distance <= stop_distance + 200.0;
+                        let is_stopped_here = !is_last
+                            && observation.is_stopped_at_sequence
                             && counted_next == Some(self.passed_count);
                         if distance < pass_distance || is_waiting_at_start || is_stopped_here {
                             break;
                         }
-                        if !self.records[self.passed_count].is_actual {
-                            let is_gap_short = time - from_time <= MAX_INTERPOLATION_SECONDS;
-                            let passed_at = self.sighting.filter(|_| is_gap_short).map(|_| {
+                        let is_gap_short = time - from_time <= MAX_INTERPOLATION_SECONDS;
+                        let passed_at = self.sighting.filter(|_| is_gap_short).map(|_| {
+                            if distance > from_distance && from_distance < pass_distance {
                                 let fraction = ((pass_distance - from_distance)
                                     / (distance - from_distance))
                                     .clamp(0.0, 1.0);
                                 from_time + (fraction * (time - from_time) as f64).round() as i64
-                            });
-                            self.records[self.passed_count].arrival = passed_at;
-                            self.records[self.passed_count].departure = passed_at;
+                            } else {
+                                time
+                            }
+                        });
+                        let record = &mut self.records[self.passed_count];
+                        if record.arrival.is_none() {
+                            record.arrival = passed_at;
+                        }
+                        if record.departure.is_none() {
+                            record.departure = passed_at;
                         }
                         self.passed_count += 1;
                     }
@@ -219,12 +254,24 @@ impl TrackedTrip {
                 .is_some_and(|previous| time - previous <= MAX_INTERPOLATION_SECONDS);
             let jump = next.saturating_sub(self.passed_count);
             while self.passed_count < next {
-                if !self.records[self.passed_count].is_actual {
-                    let passed_at = (!is_first && is_gap_short && jump == 1).then_some(time);
-                    self.records[self.passed_count].arrival = passed_at;
-                    self.records[self.passed_count].departure = passed_at;
+                let passed_at = (!is_first && is_gap_short && jump == 1).then_some(time);
+                let record = &mut self.records[self.passed_count];
+                if record.arrival.is_none() {
+                    record.arrival = passed_at;
+                }
+                if record.departure.is_none() {
+                    record.departure = passed_at;
                 }
                 self.passed_count += 1;
+            }
+            if observation.is_stopped_at_sequence
+                && next + 1 == stop_times.len()
+                && self.passed_count == next
+            {
+                if self.records[next].arrival.is_none() {
+                    self.records[next].arrival = Some(time);
+                }
+                self.passed_count = stop_times.len();
             }
         }
 
@@ -255,8 +302,12 @@ impl TrackedTrip {
         });
         let by_last_stop = self.records[previous]
             .departure
-            .or(self.records[previous].arrival)
-            .map(|passed_at| passed_at - previous_stop.departure());
+            .map(|passed_at| passed_at - previous_stop.departure())
+            .or_else(|| {
+                self.records[previous]
+                    .arrival
+                    .map(|passed_at| passed_at - previous_stop.arrival())
+            });
         let is_arrived_at_next = self
             .records
             .get(next)
@@ -275,28 +326,48 @@ impl TrackedTrip {
                 record
                     .arrival
                     .or(record.departure)
+                    .or(self.seen_at)
+                    .or_else(|| self.estimate.map(|estimate| last_stop.arrival() + estimate))
                     .unwrap_or(last_stop.arrival()),
             );
         }
-        if let Some(prediction) = self.predictions.get(last_index).copied().flatten()
-            && let Some(time) = prediction.arrival.or(prediction.departure)
-        {
-            return Some(time);
+        let by_prediction = self
+            .predictions
+            .get(last_index)
+            .copied()
+            .flatten()
+            .and_then(|prediction| prediction.arrival.or(prediction.departure));
+        let by_estimate = self
+            .estimate
+            .map(|estimate| last_stop.arrival() + estimate);
+        match (by_prediction, by_estimate) {
+            (Some(prediction), Some(estimate)) => Some(prediction.max(estimate)),
+            (Some(prediction), None) => Some(prediction),
+            (None, Some(estimate)) => Some(estimate),
+            (None, None) => Some(last_stop.arrival()),
         }
-        Some(last_stop.arrival() + self.estimate.unwrap_or(0))
     }
 
-    pub fn stops(&self, stop_times: &[StopTime], now: i64) -> Vec<StopStatus> {
+    pub fn stops(
+        &self,
+        stop_times: &[StopTime],
+        now: i64,
+        has_active_vehicle: bool,
+    ) -> Vec<StopStatus> {
         let next = self.passed_count;
-        let is_tracked = self.estimate.is_some();
+        let is_tracked = has_active_vehicle || self.is_authoritative_stops;
         let keep_ahead =
             |time: Option<i64>| time.map(|time| if is_tracked { time.max(now) } else { time });
+        let arrived_at_next = self
+            .records
+            .get(next)
+            .is_some_and(|record| record.arrival.is_some());
+        let anchor_to_departure = arrived_at_next || next == 0;
         let mut delay = self.estimate.zip(stop_times.get(next)).map(|(estimate, next_stop)| {
-            let arrived = self
-                .records
-                .get(next)
-                .is_some_and(|record| record.arrival.is_some());
-            let anchor = if arrived {
+            if !is_tracked {
+                return estimate;
+            }
+            let anchor = if anchor_to_departure {
                 next_stop.departure()
             } else {
                 next_stop.arrival()
@@ -308,7 +379,8 @@ impl TrackedTrip {
         for (position, stop_time) in stop_times.iter().enumerate() {
             let record = self.records.get(position).copied().unwrap_or_default();
             let prediction = self.predictions.get(position).copied().flatten();
-            let is_skipped = record.is_skipped || prediction.is_some_and(|p| p.is_skipped);
+            let is_skipped =
+                record.is_skipped || (!record.is_actual && prediction.is_some_and(|p| p.is_skipped));
 
             if position < next {
                 if is_skipped {
@@ -339,8 +411,9 @@ impl TrackedTrip {
                 continue;
             }
 
+            let is_departure_anchored = position == next && anchor_to_departure;
             let stop_delay = delay;
-            if stop_time.is_timepoint {
+            if stop_time.is_timepoint && !is_departure_anchored {
                 let dwell = stop_time.departure() - stop_time.arrival();
                 delay = delay.map(|delay| (delay - dwell).max(0));
             }
@@ -353,10 +426,10 @@ impl TrackedTrip {
                 None => (
                     stop_delay.map(|delay| stop_time.arrival() + delay),
                     stop_delay.map(|delay| {
-                        if stop_time.is_timepoint {
-                            (stop_time.arrival() + delay).max(stop_time.departure())
-                        } else {
+                        if is_departure_anchored || !stop_time.is_timepoint {
                             stop_time.departure() + delay
+                        } else {
+                            (stop_time.arrival() + delay).max(stop_time.departure())
                         }
                     }),
                 ),
@@ -413,7 +486,7 @@ mod tests {
 
         // Standing at stop 1 during scheduled dwell (1120..1180) at t=1150:
         // arrival is actual (1120), departure stays on time (1180), not passed yet.
-        let statuses = tracked.stops(&stops, 1150);
+        let statuses = tracked.stops(&stops, 1150, true);
         assert!(statuses[0].is_passed);
         assert_eq!(statuses[0].departure, Some(1005));
         assert!(!statuses[1].is_passed);
@@ -429,7 +502,7 @@ mod tests {
             },
             false,
         );
-        let statuses = tracked.stops(&stops, 1215);
+        let statuses = tracked.stops(&stops, 1215, true);
         assert!(statuses[1].is_passed);
         assert_eq!(statuses[1].arrival, Some(1120));
         assert_eq!(statuses[1].departure, Some(1210));
@@ -462,7 +535,7 @@ mod tests {
             true,
         );
 
-        let statuses = tracked.stops(&stops, 1430);
+        let statuses = tracked.stops(&stops, 1430, true);
         assert!(!statuses[0].is_skipped);
         assert!(!statuses[1].is_skipped);
         assert!(statuses[2].is_skipped);
@@ -524,7 +597,7 @@ mod tests {
             },
         );
 
-        let statuses = tracked.stops(&stops, 1135);
+        let statuses = tracked.stops(&stops, 1135, false);
         assert!(statuses[0].is_passed);
         assert!(!statuses[1].is_passed);
         assert_eq!(statuses[1].arrival, Some(1120));
@@ -542,7 +615,7 @@ mod tests {
             vec![None; 5],
             1610,
         );
-        let statuses = tracked.stops(&stops, 1610);
+        let statuses = tracked.stops(&stops, 1610, false);
         assert!(statuses[4].is_passed);
         assert_eq!(statuses[4].arrival, Some(1605));
         assert_eq!(statuses[4].departure, None);
@@ -603,8 +676,160 @@ mod tests {
                 is_stopped_at_sequence: false,
             },
         );
-        let statuses = tracked.stops(&stops, 1750);
+        let statuses = tracked.stops(&stops, 1750, true);
         assert!(statuses[4].is_passed);
+        assert!(tracked.has_ended(&stops));
         assert_eq!(tracked.expected_end(&stops), statuses[4].arrival);
+    }
+
+    #[test]
+    fn expected_end_respects_late_estimate_over_stale_prediction() {
+        let stops = sample_stops();
+        let mut tracked = TrackedTrip::default();
+        // Bus departs stop 3 10 minutes late (+600s), so estimated end is 2200.
+        tracked.record_event(
+            &stops,
+            StopEvent {
+                position: 3,
+                kind: StopEventKind::Departed,
+                time: 2020,
+            },
+            false,
+        );
+        // Stale prediction still thinks last stop arrival is 1900.
+        tracked.predictions = vec![
+            None,
+            None,
+            None,
+            None,
+            Some(Prediction {
+                arrival: Some(1900),
+                departure: None,
+                is_skipped: false,
+            }),
+        ];
+        assert_eq!(tracked.expected_end(&stops), Some(2200));
+
+        // Active vehicle clamps stale prediction to now; inactive vehicle lets it age out.
+        let live_active = tracked.stops(&stops, 2150, true);
+        assert_eq!(live_active[4].arrival, Some(2150));
+        let live_inactive = tracked.stops(&stops, 2150, false);
+        assert_eq!(live_inactive[4].arrival, Some(1900));
+    }
+
+    #[test]
+    fn stopped_at_terminus_marks_trip_ended_even_without_transition() {
+        let stops = sample_stops();
+        let mut tracked = TrackedTrip::default();
+        tracked.observe(
+            &stops,
+            None,
+            Observation {
+                time: 1605,
+                distance: None,
+                stop_sequence: Some(5),
+                is_stopped_at_sequence: true,
+            },
+        );
+        assert!(tracked.has_ended(&stops));
+        let statuses = tracked.stops(&stops, 1605, true);
+        assert!(statuses[4].is_passed);
+        assert_eq!(statuses[4].arrival, Some(1605));
+    }
+
+    #[test]
+    fn arrived_at_timepoint_does_not_double_subtract_dwell() {
+        let stops = sample_stops(); // stop 1: arrival 1120, departure 1180 (60s dwell, timepoint)
+        let mut tracked = TrackedTrip::default();
+
+        // Arrived on time at stop 1 at 1120.
+        tracked.record_event(
+            &stops,
+            StopEvent {
+                position: 1,
+                kind: StopEventKind::Arrived,
+                time: 1120,
+            },
+            false,
+        );
+        // At 1150 (30s into scheduled 60s dwell), vehicle is still on time (0s delay),
+        // NOT 60s early.
+        let statuses = tracked.stops(&stops, 1150, true);
+        assert_eq!(statuses[1].arrival, Some(1120));
+        assert_eq!(statuses[1].departure, Some(1180));
+        assert_eq!(statuses[2].arrival, Some(stops[2].arrival()));
+    }
+
+    #[test]
+    fn apply_authoritative_stops_replaces_stale_records() {
+        let stops = sample_stops();
+        let mut tracked = TrackedTrip::default();
+
+        tracked.apply_authoritative_stops(
+            &stops,
+            false,
+            &[
+                StopEvent {
+                    position: 0,
+                    kind: StopEventKind::Departed,
+                    time: 1000,
+                },
+                StopEvent {
+                    position: 1,
+                    kind: StopEventKind::Departed,
+                    time: 1185,
+                },
+            ],
+            vec![None; stops.len()],
+            1190,
+        );
+        assert!(tracked.stops(&stops, 1190, true)[1].is_passed);
+
+        // Corrected feed: stop 1 has NOT been departed yet.
+        tracked.apply_authoritative_stops(
+            &stops,
+            false,
+            &[StopEvent {
+                position: 0,
+                kind: StopEventKind::Departed,
+                time: 1000,
+            }],
+            vec![None; stops.len()],
+            1195,
+        );
+        let statuses = tracked.stops(&stops, 1195, true);
+        assert!(!statuses[1].is_passed);
+        assert_eq!(statuses[1].departure, Some(1195));
+    }
+
+    #[test]
+    fn observe_ignores_non_finite_distance() {
+        let stops = sample_stops();
+        let pattern = Pattern {
+            shape: "test:shape".to_string(),
+            distances: vec![0.0, 500.0, 1000.0, 1500.0, 2000.0],
+        };
+        let mut tracked = TrackedTrip::default();
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1050,
+                distance: Some(250.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1060,
+                distance: Some(f64::NAN),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        assert_eq!(tracked.sighting, Some((250.0, 1050)));
     }
 }

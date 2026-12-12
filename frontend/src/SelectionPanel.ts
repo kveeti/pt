@@ -5,8 +5,6 @@ import { AppRoute } from "./routes.ts"
 import type { SelectedVehicle } from "./VehicleMap.ts"
 
 const SOON_MINUTES = 10
-const PASSED_GRACE_MS = 60_000
-const LIVE_PASSED_GRACE_MS = 15_000
 const SHOWN_DELAY_SECONDS = 120
 const SHEET_GLIDE_MS = 250
 const SHEET_FLING_MS = 200
@@ -36,11 +34,10 @@ export const Line = Schema.Struct({
   route: Schema.String,
   mode: Schema.String,
   headsign: Schema.String,
-  stop: Schema.NullOr(Schema.String),
-  stopName: Schema.NullOr(Schema.String),
+  stop: Schema.String,
+  stopName: Schema.String,
   stopPlatform: Schema.NullOr(Schema.String),
-  departures: Schema.Array(Departure),
-  leaving: Schema.Array(Schema.String)
+  departures: Schema.Array(Departure)
 })
 
 export const Area = Schema.Struct({
@@ -79,13 +76,7 @@ export const TripPanel = Schema.Struct({ key: Schema.String, value: Schema.NullO
 export type TripPanel = typeof TripPanel.Type
 
 export const nextStopIndex = (trip: TripPanel) =>
-  (trip.value?.stops ?? []).findIndex((stop) =>
-    !stop.isPassed && (
-      stop.liveTime === null
-        ? stop.time * 1000 >= trip.now - PASSED_GRACE_MS
-        : stop.liveTime * 1000 >= trip.now - LIVE_PASSED_GRACE_MS
-    )
-  )
+  (trip.value?.stops ?? []).findIndex((stop) => !stop.isPassed && !stop.isSkipped)
 
 const clock = new Intl.DateTimeFormat("fi-FI", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Helsinki" })
 
@@ -103,10 +94,11 @@ const rowTimes = <M>(
   format: (time: number) => string
 ) => {
   const isLive = row.liveTime !== null && !isCanceled
-  const isOffSchedule = isLive && Math.abs((row.liveTime ?? row.time) - row.time) >= SHOWN_DELAY_SECONDS
+  const shownTime = isLive ? row.liveTime! : row.time
+  const isOffSchedule = isLive && Math.abs(shownTime - row.time) >= SHOWN_DELAY_SECONDS
   return [
     isOffSchedule && h.span.class("panel-row-planned").children(clock.format(row.time * 1000)),
-    h.time.class(isLive ? "panel-row-time is-live" : "panel-row-time").children(format(row.liveTime ?? row.time))
+    h.time.class(isLive ? "panel-row-time is-live" : "panel-row-time").children(format(shownTime))
   ]
 }
 
@@ -124,20 +116,35 @@ const rowClass = (isCanceled: boolean, isPassed: boolean, isAnchor: boolean) =>
 const ScrollToNow = Mount.make(
   "ScrollToNow",
   { args: { key: Schema.String, isLoaded: Schema.Boolean } },
-  (list: HTMLElement, _args, changes) => {
-    let scrolledKey: string | null = null
-    return Stream.runForEach(changes, ({ key, isLoaded }) =>
-      Effect.sync(() => {
-        if (!isLoaded || scrolledKey === key) return
-        scrolledKey = key
-        requestAnimationFrame(() => {
-          const anchor = list.querySelector<HTMLElement>(".panel-anchor")
-          if (anchor === null) return
-          const margin = parseFloat(getComputedStyle(anchor).scrollMarginTop)
-          list.scrollTop += anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - margin
-        })
-      })).pipe(Effect.as(Component.noop))
-  }
+  (list: HTMLElement, _args, changes) =>
+    Effect.gen(function*() {
+      let scrolledKey: string | null = null
+      let frame = 0
+      yield* Effect.addFinalizer(() => Effect.sync(() => cancelAnimationFrame(frame)))
+      yield* Stream.runForEach(changes, ({ key, isLoaded }) =>
+        Effect.sync(() => {
+          if (!isLoaded || scrolledKey === key) return
+          cancelAnimationFrame(frame)
+          frame = requestAnimationFrame(() => {
+            const anchor = list.querySelector<HTMLElement>(".panel-anchor")
+            if (anchor === null) return
+            scrolledKey = key
+            const margin = parseFloat(getComputedStyle(anchor).scrollMarginTop) || 0
+            const listScrollable = getComputedStyle(list).overflowY !== "visible" && list.scrollHeight > list.clientHeight + 1
+            if (listScrollable) {
+              list.scrollTop += anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - margin
+              return
+            }
+            const sheet = list.closest<HTMLElement>(".sheet")
+            if (sheet === null) return
+            const header = sheet.querySelector<HTMLElement>(".panel-header")
+            const headerBottom = header === null ? sheet.getBoundingClientRect().top : header.getBoundingClientRect().bottom
+            const delta = anchor.getBoundingClientRect().top - headerBottom - margin
+            if (delta > 0) sheet.scrollTop += delta
+          })
+        })).pipe(Effect.forkScoped)
+      return Component.noop
+    })
 )
 
 export const Sheet = Mount.make(
@@ -193,9 +200,17 @@ export const Sheet = Mount.make(
         lastTime: number
         velocity: number
       } | null = null
+      const resetDrag = () => {
+        if (drag !== null && drag.isActive) {
+          shiftList(drag.list, 0)
+          sheet.scrollTop = drag.full + drag.offset
+          sheet.style.scrollSnapType = ""
+        }
+        drag = null
+      }
       const onTouchStart = (event: TouchEvent) => {
         stop()
-        drag = null
+        resetDrag()
         const touch = event.touches[0]
         const points = detents()
         const list = sheet.querySelector<HTMLElement>(".panel-list")
@@ -262,6 +277,7 @@ export const Sheet = Mount.make(
         () =>
           Effect.sync(() => {
             stop()
+            resetDrag()
             sheet.removeEventListener("touchstart", onTouchStart)
             sheet.removeEventListener("touchmove", onTouchMove)
             sheet.removeEventListener("touchend", onTouchEnd)
@@ -276,6 +292,7 @@ export const Sheet = Mount.make(
       const contentSize = yield* Effect.acquireRelease(
         Effect.sync(() =>
           new ResizeObserver(([entry]) => {
+            if (!isWide.matches) return
             const size = entry?.borderBoxSize[0]
             if (size !== undefined) card?.style.setProperty("--content-height", `${size.blockSize}px`)
           })
@@ -357,20 +374,27 @@ export const SelectionPanel = <M>(
 
   const trip = options.trip
   const isStale = trip !== null && trip.key !== options.key
+  const activeTrip = isStale ? null : trip
   const stops = trip?.value?.stops ?? []
-  const nextIndex = trip === null ? -1 : nextStopIndex(trip)
-  const isCanceled = trip?.value?.isCanceled ?? false
-  const isEnded = !isCanceled && (options.vehicle?.isEnded === true || (stops.length > 0 && nextIndex === -1))
-  const badge = options.vehicle ?? (isStale ? null : trip?.value) ?? null
+  const nextIndex = activeTrip === null ? -1 : nextStopIndex(activeTrip)
+  const isCanceled = activeTrip?.value?.isCanceled ?? false
+  const isEnded = !isCanceled && (
+    options.vehicle?.isEnded === true ||
+    (activeTrip !== null && stops.length > 0 && nextIndex === -1)
+  )
+  const badge = options.vehicle ?? activeTrip?.value ?? null
 
-  const shownFrom = Math.max(0, (nextIndex === -1 ? stops.length : nextIndex) - SHOWN_PASSED_STOPS)
+  const shownFrom = isCanceled
+    ? 0
+    : Math.max(0, (nextIndex === -1 ? stops.length : nextIndex) - SHOWN_PASSED_STOPS)
   const earlierCount = shownFrom < 2 ? 0 : shownFrom
   const stopRows = (from: number, to: number) =>
     stops.slice(from, to).flatMap((stop, offset) => {
       const index = from + offset
+      const isRowPassed = !isCanceled && (isEnded || stop.isPassed)
       return [
-        index === nextIndex && h.li.class(`panel-bus panel-anchor mode-${badge?.mode ?? ""}`),
-        h.li.class(rowClass(isCanceled || stop.isSkipped, index < nextIndex || nextIndex === -1, false)).children(
+        !isCanceled && !isEnded && index === nextIndex && h.li.class(`panel-bus panel-anchor mode-${badge?.mode ?? ""}`),
+        h.li.class(rowClass(isCanceled || stop.isSkipped, isRowPassed, false)).children(
           h.a
             .class("panel-row-name panel-stop-row")
             .attrs({ href: AppRoute.Stop.href({ params: { id: stop.id } }) })
@@ -392,13 +416,15 @@ export const SelectionPanel = <M>(
       ),
       h.div.class("panel-title").children(
         h.h2.class("panel-trip-title").children(trip?.value?.headsign ?? ""),
-        isEnded && h.span.class("panel-status").children("Trip ended")
+        isCanceled
+          ? h.span.class("panel-status").children("Canceled")
+          : isEnded && h.span.class("panel-status").children("Trip ended")
       ),
-      !isEnded && options.vehicle?.isOffRoute === true &&
+      !isEnded && !isCanceled && options.vehicle?.isOffRoute === true &&
         h.span.class("panel-off-route").attrs({ title: "Not on its route right now", "aria-label": "Not on its route right now" }).children("?"),
       close
     ),
-    trip !== null && trip.value === null && h.p.class("panel-empty").children("No timetable"),
+    activeTrip !== null && activeTrip.value === null && h.p.class("panel-empty").children("No timetable"),
     h.ol.class("panel-list").onMount(ScrollToNow({ key: options.key, isLoaded: stops.length > 0 && !isStale })).children(
       earlierCount > 0 && h.li.class("panel-earlier").key(options.key).children(
         h.details.children(
@@ -428,42 +454,41 @@ export const AreaSheet = <M>(
     if (minutes < 60) return `${minutes} min`
     return clock.format((departure.liveTime ?? departure.time) * 1000)
   }
-  const laterTimes = (departures: ReadonlyArray<typeof Departure.Type>) =>
-    departures.every((departure) => minutesUntil(departure) < 60)
-      ? `${departures.map(minutesUntil).join(", ")} min`
-      : departures.map((departure) => clock.format((departure.liveTime ?? departure.time) * 1000)).join(", ")
+  const laterTimes = (departures: ReadonlyArray<typeof Departure.Type>) => {
+    if (!departures.every((departure) => minutesUntil(departure) < 60)) {
+      return departures.map((departure) => clock.format((departure.liveTime ?? departure.time) * 1000)).join(", ")
+    }
+    const mins = departures.map(minutesUntil)
+    if (mins.every((m) => m > 0)) return `${mins.join(", ")} min`
+    return mins.map((m) => m === 0 ? "now" : `${m} min`).join(", ")
+  }
 
-  const lineKey = (line: typeof Line.Type) => `${line.route} ${line.headsign} ${line.stop}`
+  const lineKey = (line: typeof Line.Type) => `${line.mode} ${line.route} ${line.headsign} ${line.stop}`
 
   return h.section.class("panel area").children(
     area !== null && lines.length === 0 && h.p.class("panel-empty").children("No departures nearby"),
     h.ol.class("panel-list").children(
       ...lines.map((line) => {
         const [first, ...later] = line.departures
-        const leaving = line.leaving[0]
-        const href = first !== undefined
-          ? AppRoute.Trip.href({ params: { id: first.trip } })
-          : leaving !== undefined
-          ? AppRoute.Vehicle.href({ params: { id: leaving } })
-          : null
-        return href !== null && h.li.class(rowClass(first?.isCanceled ?? false, first === undefined, false)).key(lineKey(line)).children(
+        if (first === undefined) return false
+        const href = AppRoute.Trip.href({ params: { id: first.trip } })
+        const isAllCanceled = line.departures.every((d) => d.isCanceled)
+        return h.li.class(rowClass(isAllCanceled, false, false)).key(lineKey(line)).children(
           h.span.class(`route-badge mode-${line.mode}`).children(line.route),
           h.a
             .class("area-row-text")
             .attrs({ href })
             .children(
               h.span.class("panel-row-name").children(line.headsign),
-              line.stopName !== null && h.span.class("area-row-stop").children(
+              h.span.class("area-row-stop").children(
                 h.span.class("panel-stop-name").children(line.stopName),
                 platformBadge(h, line.stopPlatform)
               )
             ),
           h.div.class("area-row-times").children(
-            first === undefined
-              ? h.span.class("panel-row-time").children("left")
-              : h.time
-                .class(first.liveTime !== null && !first.isCanceled ? "panel-row-time is-live" : "panel-row-time")
-                .children(firstTime(first)),
+            h.time
+              .class(first.liveTime !== null && !first.isCanceled ? "panel-row-time is-live" : "panel-row-time")
+              .children(firstTime(first)),
             later.length > 0 && h.span.class("area-row-later").children(laterTimes(later))
           )
         )

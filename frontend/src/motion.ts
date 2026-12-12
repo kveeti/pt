@@ -1,6 +1,6 @@
 export interface Shape {
-  readonly coordinates: ReadonlyArray<readonly [number, number]>
-  readonly distances: ReadonlyArray<number>
+  readonly coordinates: Float64Array
+  readonly distances: Float32Array
 }
 
 export interface Sample {
@@ -42,6 +42,8 @@ export interface Motion {
   lat: number
   shape: string | null
   distance: number
+  lastDistance: number
+  segmentIndex: number
   heldDistance: number | null
   heading: number | null
 }
@@ -73,14 +75,38 @@ const SMOOTHING_STEP_METERS = 5
 const SMOOTHING_SAMPLES = 8
 const SMOOTHING_WEIGHT = (SMOOTHING_SAMPLES + 1) ** 2
 const HEADING_SPAN_METERS = 15
+const HEADING_OFFSET = HEADING_SPAN_METERS / SMOOTHING_STEP_METERS
 
 const MOVING: Plan = { kind: "moving" }
+const STOPPED_AT_STOP: Plan = { kind: "stopped", isAtStop: true }
+const STOPPED_NOT_AT_STOP: Plan = { kind: "stopped", isAtStop: false }
+
+export const shapeCoordinates = (shape: Shape): Array<[number, number]> => {
+  const { coordinates } = shape
+  const count = coordinates.length >>> 1
+  const out = new Array<[number, number]>(count)
+  for (let i = 0; i < count; i++) {
+    out[i] = [coordinates[i * 2]!, coordinates[i * 2 + 1]!]
+  }
+  return out
+}
+
+const MAX_DERIVED_SPEED_MPS = 60
 
 export const toReport = (sample: Sample, previous: Report | undefined): Report => {
-  const { lon, lat, speed, heading, shape, distance } = sample
+  const { lon, lat, shape, distance } = sample
+  const speed = sample.speed !== null && Number.isFinite(sample.speed) ? Math.max(0, sample.speed) : null
+  const heading = sample.heading !== null && Number.isFinite(sample.heading) ? sample.heading : null
+  const sampleAcceleration = sample.acceleration !== null && Number.isFinite(sample.acceleration) ? sample.acceleration : null
   const isDoorOpen = sample.isDoorOpen ?? false
   const isAtStop = sample.isAtStop ?? false
-  const isRepeat = previous !== undefined && lon === previous.lon && lat === previous.lat && shape === previous.shape
+  const isRepeat = previous !== undefined &&
+    lon === previous.lon &&
+    lat === previous.lat &&
+    shape === previous.shape &&
+    distance === previous.distance &&
+    (speed === null || Math.abs(speed - previous.speed) < 0.05) &&
+    (heading === null || previous.speed < STOPPED_SPEED)
   if (isRepeat) return { ...previous, isDoorOpen, isAtStop }
 
   const isSameShape = previous !== undefined && shape !== null && previous.shape === shape
@@ -91,33 +117,55 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     ? Math.min(sentAt, Math.max(sentAt - MAX_TIME_SHIFT_MS, previous.sentAt + travelled / averageSpeed * 1000))
     : sentAt
   const elapsed = previous === undefined ? 0 : time - previous.time
-  const sentGap = previous === undefined ? 0 : sentAt - previous.sentAt
-  const shapeSpeed = elapsed > 0 ? travelled / elapsed * 1000 : 0
+  const hasElapsed = previous !== undefined && elapsed > 0
+  const sentGap = previous === undefined ? 0 : Math.max(0, sentAt - previous.sentAt)
+  const shapeSpeed = hasElapsed ? travelled / elapsed * 1000 : 0
 
   const radians = (heading ?? 0) * Math.PI / 180
   const metersPerMs = (speed ?? 0) / 1000
+  const cosLat = Math.max(0.01, Math.cos(lat * Math.PI / 180))
   const isHeadingKnown = speed !== null && heading !== null
   const metersPerSecond = speed ?? (previous === undefined
     ? Math.max(0, shapeSpeed)
-    : previous.speed + (Math.max(0, shapeSpeed) - previous.speed) * Math.min(1, elapsed / SPEED_SMOOTHING_MS))
-  const estimatedAcceleration = previous === undefined || speed === null ? 0 : (metersPerSecond - previous.speed) / elapsed * 1000
+    : hasElapsed
+    ? previous.speed + (Math.max(0, shapeSpeed) - previous.speed) * Math.min(1, elapsed / SPEED_SMOOTHING_MS)
+    : previous.speed)
+  const estimatedAcceleration = hasElapsed && speed !== null ? (metersPerSecond - previous.speed) / elapsed * 1000 : 0
+  const rawAcceleration = sampleAcceleration ?? estimatedAcceleration
+  const acceleration = Number.isFinite(rawAcceleration)
+    ? Math.min(MAX_ACCELERATION, Math.max(MIN_ACCELERATION, rawAcceleration))
+    : 0
+
+  let lonPerMs = 0
+  let latPerMs = 0
+  if (isHeadingKnown) {
+    lonPerMs = metersPerMs * Math.sin(radians) / (METERS_PER_DEGREE * cosLat)
+    latPerMs = metersPerMs * Math.cos(radians) / METERS_PER_DEGREE
+  } else if (hasElapsed && metersPerSecond >= STOPPED_SPEED) {
+    let dLon = lon - previous.lon
+    if (dLon > 180) dLon -= 360
+    else if (dLon < -180) dLon += 360
+    const dLat = lat - previous.lat
+    const rawLonPerMs = dLon / elapsed
+    const rawLatPerMs = dLat / elapsed
+    const derivedMps = Math.hypot(rawLonPerMs * METERS_PER_DEGREE * cosLat, rawLatPerMs * METERS_PER_DEGREE) * 1000
+    const scale = derivedMps > MAX_DERIVED_SPEED_MPS ? MAX_DERIVED_SPEED_MPS / derivedMps : 1
+    lonPerMs = rawLonPerMs * scale
+    latPerMs = rawLatPerMs * scale
+  }
 
   return {
     time,
     sentAt,
     lon,
     lat,
-    lonPerMs: isHeadingKnown
-      ? metersPerMs * Math.sin(radians) / (METERS_PER_DEGREE * Math.cos(lat * Math.PI / 180))
-      : previous === undefined ? 0 : (lon - previous.lon) / elapsed,
-    latPerMs: isHeadingKnown
-      ? metersPerMs * Math.cos(radians) / METERS_PER_DEGREE
-      : previous === undefined ? 0 : (lat - previous.lat) / elapsed,
+    lonPerMs,
+    latPerMs,
     shape,
     distance,
     speed: metersPerSecond,
-    acceleration: Math.min(MAX_ACCELERATION, Math.max(MIN_ACCELERATION, sample.acceleration ?? estimatedAcceleration)),
-    maxPredictMs: sentAt - time + (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS))),
+    acceleration,
+    maxPredictMs: Math.max(0, sentAt - time) + (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS))),
     correctionSeconds: Math.min(MAX_CORRECTION_SECONDS, Math.max(MIN_CORRECTION_SECONDS, sentGap / 1000 * CORRECTION_GAPS)),
     isDoorOpen,
     isAtStop
@@ -129,49 +177,37 @@ const travelledMeters = (speed: number, acceleration: number, seconds: number) =
   return Math.max(0, speed * movingSeconds + acceleration * movingSeconds * movingSeconds / 2)
 }
 
-export const pointAt = (shape: Shape, distance: number): readonly [number, number] => {
-  const { coordinates, distances } = shape
-  let low = 0
-  let high = distances.length - 1
-  if (distance <= 0) return coordinates[low]!
-  if (distance >= distances[high]!) return coordinates[high]!
+const findSegment = (distances: Float32Array, distance: number, hint: number): number => {
+  const last = distances.length - 1
+  if (distance <= 0) return 0
+  if (distance >= distances[last]!) return last - 1
 
+  if (hint >= 0 && hint < last) {
+    if (distances[hint]! <= distance && distance <= distances[hint + 1]!) return hint
+    if (hint + 1 < last && distances[hint + 1]! <= distance && distance <= distances[hint + 2]!) return hint + 1
+    if (hint > 0 && distances[hint - 1]! <= distance && distance <= distances[hint]!) return hint - 1
+  }
+
+  let low = 0
+  let high = last
   while (high - low > 1) {
     const middle = (low + high) >> 1
     if (distances[middle]! <= distance) low = middle
     else high = middle
   }
-
-  const span = distances[high]! - distances[low]!
-  const progress = span === 0 ? 0 : (distance - distances[low]!) / span
-  const [fromLon, fromLat] = coordinates[low]!
-  const [toLon, toLat] = coordinates[high]!
-  return [fromLon + (toLon - fromLon) * progress, fromLat + (toLat - fromLat) * progress]
+  return low
 }
 
-const bearing = (from: readonly [number, number], to: readonly [number, number]) => {
-  const east = (to[0] - from[0]) * Math.cos(from[1] * Math.PI / 180)
-  const north = to[1] - from[1]
+const bearingScalar = (fromLon: number, fromLat: number, toLon: number, toLat: number) => {
+  const east = (toLon - fromLon) * Math.cos(fromLat * Math.PI / 180)
+  const north = toLat - fromLat
   return east === 0 && north === 0 ? null : Math.atan2(east, north) * 180 / Math.PI
-}
-
-const smoothPointAt = (shape: Shape, distance: number): readonly [number, number] => {
-  let lon = 0
-  let lat = 0
-  for (let offset = -SMOOTHING_SAMPLES; offset <= SMOOTHING_SAMPLES; offset++) {
-    const weight = (SMOOTHING_SAMPLES + 1 - Math.abs(offset)) / SMOOTHING_WEIGHT
-    const [sampleLon, sampleLat] = pointAt(shape, distance + offset * SMOOTHING_STEP_METERS)
-    lon += sampleLon * weight
-    lat += sampleLat * weight
-  }
-  return [lon, lat]
 }
 
 export const planFor = (report: Report): Plan => {
   if (report.speed < STOPPED_SPEED) {
-    return { kind: "stopped", isAtStop: report.isDoorOpen || report.isAtStop }
+    return report.isDoorOpen || report.isAtStop ? STOPPED_AT_STOP : STOPPED_NOT_AT_STOP
   }
-
   return MOVING
 }
 
@@ -180,20 +216,38 @@ export const step = (motion: Motion, report: Report, shape: Shape | null, plan: 
   const seconds = predictMs / 1000
   const isPredicting = predictMs < report.maxPredictMs
 
-  if (shape === null || report.distance === null) {
+  if (shape === null || report.distance === null || shape.distances.length < 2) {
     motion.shape = null
-    const targetLon = report.lon + report.lonPerMs * predictMs
-    const targetLat = report.lat + report.latPerMs * predictMs
-    if (isResuming) {
+    motion.heldDistance = null
+    motion.lastDistance = NaN
+    motion.segmentIndex = 0
+    const isStopped = plan.kind === "stopped"
+    const targetLon = isStopped ? report.lon : report.lon + report.lonPerMs * predictMs
+    const targetLat = isStopped ? report.lat : report.lat + report.latPerMs * predictMs
+    let dLon = targetLon - motion.lon
+    if (dLon > 180) dLon -= 360
+    else if (dLon < -180) dLon += 360
+    const dLat = targetLat - motion.lat
+    const cosLat = Math.max(0.01, Math.cos(targetLat * Math.PI / 180))
+    const gapMeters = Math.hypot(dLon * cosLat, dLat) * METERS_PER_DEGREE
+    const isFarOff = !Number.isFinite(gapMeters) || gapMeters > Math.max(SNAP_METERS, report.speed * SNAP_SECONDS)
+    if (isResuming || isFarOff) {
       motion.lon = targetLon
       motion.lat = targetLat
+    } else {
+      const dt = Math.min(frameSeconds, report.correctionSeconds)
+      const msPerSecond = isPredicting && !isStopped ? 1000 : 0
+      motion.lon += (report.lonPerMs * msPerSecond + dLon / report.correctionSeconds) * dt
+      motion.lat += (report.latPerMs * msPerSecond + dLat / report.correctionSeconds) * dt
     }
-    const msPerSecond = isPredicting ? 1000 : 0
-    motion.lon += (report.lonPerMs * msPerSecond + (targetLon - motion.lon) / report.correctionSeconds) * frameSeconds
-    motion.lat += (report.latPerMs * msPerSecond + (targetLat - motion.lat) / report.correctionSeconds) * frameSeconds
-    motion.heading = bearing([report.lon, report.lat], [report.lon + report.lonPerMs, report.lat + report.latPerMs]) ?? motion.heading
+    if (!isStopped) {
+      motion.heading = bearingScalar(report.lon, report.lat, report.lon + report.lonPerMs, report.lat + report.latPerMs) ?? motion.heading
+    }
     return
   }
+
+  const isShapeChanged = motion.shape !== report.shape
+  if (isShapeChanged) motion.heldDistance = null
 
   if (plan.kind === "stopped") {
     const isMovedAway = motion.heldDistance === null || Math.abs(report.distance - motion.heldDistance) > HOLD_METERS
@@ -203,31 +257,88 @@ export const step = (motion: Motion, report: Report, shape: Shape | null, plan: 
   }
 
   const { acceleration } = report
-  const length = shape.distances[shape.distances.length - 1]!
+  const { coordinates, distances } = shape
+  const last = distances.length - 1
+  const length = distances[last]!
   const unclampedTarget = plan.kind === "stopped"
     ? motion.heldDistance ?? report.distance
     : report.distance + travelledMeters(report.speed, acceleration, seconds)
   const target = Math.min(length, Math.max(0, unclampedTarget))
-  const expectedSpeed = isPredicting && plan.kind !== "stopped"
+  const atBoundary = unclampedTarget >= length || unclampedTarget <= 0
+  const expectedSpeed = isPredicting && plan.kind !== "stopped" && !atBoundary
     ? Math.max(0, report.speed + acceleration * seconds)
     : 0
 
-  const isFarOff = Math.abs(target - motion.distance) > Math.max(SNAP_METERS, report.speed * SNAP_SECONDS)
-  if (motion.shape !== report.shape || isResuming || isFarOff) {
+  const isFarOff = !Number.isFinite(motion.distance) ||
+    Math.abs(target - motion.distance) > Math.max(SNAP_METERS, report.speed * SNAP_SECONDS)
+  const snapped = isShapeChanged || isResuming || isFarOff
+  let nextDistance: number
+  if (snapped) {
     motion.shape = report.shape
-    motion.distance = target
+    motion.lastDistance = NaN
+    if (isShapeChanged) motion.segmentIndex = 0
+    nextDistance = target
+  } else {
+    const dt = Math.min(frameSeconds, report.correctionSeconds)
+    const error = target - motion.distance
+    const speed = expectedSpeed + error / report.correctionSeconds
+    const isBacktracking = error < -MAX_BACKTRACK_METERS || plan.kind === "stopped"
+    nextDistance = Math.min(length, Math.max(0, motion.distance + (isBacktracking ? speed : Math.max(0, speed)) * dt))
+  }
+  motion.distance = nextDistance
+
+  if (nextDistance === motion.lastDistance && motion.heading !== null) return
+  motion.lastDistance = nextDistance
+
+  const startDist = nextDistance - SMOOTHING_SAMPLES * SMOOTHING_STEP_METERS
+  let seg = findSegment(distances, startDist, motion.segmentIndex)
+  motion.segmentIndex = seg
+  const firstLon = coordinates[0]!
+  const firstLat = coordinates[1]!
+  const lastLon = coordinates[last * 2]!
+  const lastLat = coordinates[last * 2 + 1]!
+
+  let lon = 0
+  let lat = 0
+  let headingFromLon = 0
+  let headingFromLat = 0
+  let headingToLon = 0
+  let headingToLat = 0
+
+  for (let offset = -SMOOTHING_SAMPLES; offset <= SMOOTHING_SAMPLES; offset++) {
+    const d = nextDistance + offset * SMOOTHING_STEP_METERS
+    let sampleLon: number
+    let sampleLat: number
+    if (d <= 0) {
+      sampleLon = firstLon
+      sampleLat = firstLat
+    } else if (d >= length) {
+      sampleLon = lastLon
+      sampleLat = lastLat
+    } else {
+      while (seg < last - 1 && distances[seg + 1]! < d) seg++
+      const d0 = distances[seg]!
+      const span = distances[seg + 1]! - d0
+      const progress = span === 0 ? 0 : (d - d0) / span
+      const i0 = seg * 2
+      const fromLon = coordinates[i0]!
+      const fromLat = coordinates[i0 + 1]!
+      sampleLon = fromLon + (coordinates[i0 + 2]! - fromLon) * progress
+      sampleLat = fromLat + (coordinates[i0 + 3]! - fromLat) * progress
+    }
+    const weight = (SMOOTHING_SAMPLES + 1 - Math.abs(offset)) / SMOOTHING_WEIGHT
+    lon += sampleLon * weight
+    lat += sampleLat * weight
+    if (offset === -HEADING_OFFSET) {
+      headingFromLon = sampleLon
+      headingFromLat = sampleLat
+    } else if (offset === HEADING_OFFSET) {
+      headingToLon = sampleLon
+      headingToLat = sampleLat
+    }
   }
 
-  const error = target - motion.distance
-  const speed = expectedSpeed + error / report.correctionSeconds
-  const isBacktracking = error < -MAX_BACKTRACK_METERS || plan.kind === "stopped"
-  motion.distance += (isBacktracking ? speed : Math.max(0, speed)) * frameSeconds
-
-  const [lon, lat] = smoothPointAt(shape, motion.distance)
   motion.lon = lon
   motion.lat = lat
-  motion.heading = bearing(
-    pointAt(shape, motion.distance - HEADING_SPAN_METERS),
-    pointAt(shape, motion.distance + HEADING_SPAN_METERS)
-  ) ?? motion.heading
+  motion.heading = bearingScalar(headingFromLon, headingFromLat, headingToLon, headingToLat) ?? motion.heading
 }

@@ -15,6 +15,7 @@ use crate::tracker::Prediction;
 enum TripRelationship {
     Scheduled = 0,
     Canceled = 3,
+    Deleted = 7,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
@@ -117,6 +118,7 @@ pub async fn poll(
     inputs: mpsc::UnboundedSender<Input>,
 ) {
     let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut etag = None;
 
     loop {
@@ -144,9 +146,11 @@ async fn fetch(
     if response.status() == StatusCode::NOT_MODIFIED {
         return Ok(None);
     }
-    *etag = response.headers().get(ETAG).cloned();
+    let next_etag = response.headers().get(ETAG).cloned();
     let bytes = response.bytes().await?;
-    Ok(Some(<FeedMessage as prost::Message>::decode(bytes)?))
+    let feed = <FeedMessage as prost::Message>::decode(bytes)?;
+    *etag = next_etag;
+    Ok(Some(feed))
 }
 
 pub fn match_trip(
@@ -156,7 +160,10 @@ pub fn match_trip(
     now: i64,
 ) -> Option<(TripIndex, bool, Vec<Option<Prediction>>)> {
     let descriptor = update.trip?;
-    let is_canceled = descriptor.schedule_relationship() == TripRelationship::Canceled;
+    let is_canceled = matches!(
+        descriptor.schedule_relationship(),
+        TripRelationship::Canceled | TripRelationship::Deleted
+    );
     let trip = network.timetable.find(city, &descriptor, now)?;
 
     let stop_times = network.timetable.stop_times(trip);
@@ -165,29 +172,42 @@ pub fn match_trip(
         departure: Some(stop_time.departure() + departure),
         is_skipped: false,
     };
+    let propagate_stop = |stop_time: &StopTime, delay: &mut Option<i64>| -> Option<Prediction> {
+        let d = (*delay)?;
+        if stop_time.is_timepoint {
+            let arrival = stop_time.arrival() + d;
+            let departure = arrival.max(stop_time.departure());
+            *delay = Some((departure - stop_time.departure()).max(0));
+            Some(Prediction {
+                arrival: Some(arrival),
+                departure: Some(departure),
+                is_skipped: false,
+            })
+        } else {
+            Some(delayed(stop_time, d, d))
+        }
+    };
     let mut stops: Vec<Option<Prediction>> = vec![None; stop_times.len()];
     let mut position = 0;
     let mut delay = None;
     for stop_update in &update.stop_time_update {
-        let offset = match (stop_update.stop_id.as_deref(), stop_update.stop_sequence) {
-            (Some(stop_id), _) => network
-                .timetable
-                .stop_index(&format!("{city}:{stop_id}"))
-                .and_then(|target| {
-                    stop_times[position..]
-                        .iter()
-                        .position(|stop_time| stop_time.stop() == target)
-                }),
-            (None, Some(sequence)) => stop_times[position..]
+        let by_sequence = stop_update.stop_sequence.and_then(|sequence| {
+            stop_times[position..]
                 .iter()
-                .position(|stop_time| stop_time.sequence == sequence),
-            (None, None) => None,
+                .position(|stop_time| stop_time.sequence == sequence)
+        });
+        let by_stop_id = || {
+            let stop_id = stop_update.stop_id.as_deref()?;
+            let target = network.timetable.stop_index(&format!("{city}:{stop_id}"))?;
+            stop_times[position..]
+                .iter()
+                .position(|stop_time| stop_time.stop() == target)
         };
-        let Some(offset) = offset else {
+        let Some(offset) = by_sequence.or_else(by_stop_id) else {
             continue;
         };
         for index in position..position + offset {
-            stops[index] = delay.map(|delay| delayed(&stop_times[index], delay, delay));
+            stops[index] = propagate_stop(&stop_times[index], &mut delay);
         }
         position += offset;
 
@@ -222,7 +242,7 @@ pub fn match_trip(
         position += 1;
     }
     for index in position..stops.len() {
-        stops[index] = delay.map(|delay| delayed(&stop_times[index], delay, delay));
+        stops[index] = propagate_stop(&stop_times[index], &mut delay);
     }
 
     Some((trip, is_canceled, stops))

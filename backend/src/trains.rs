@@ -54,8 +54,16 @@ pub fn parse_mqtt(_topic: &str, payload: &[u8]) -> Option<Input> {
 }
 
 pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSender<Input>) {
-    for wait in [0, 2, 5, 15] {
-        if wait > 0 {
+    let mut attempt = 0u32;
+    loop {
+        if attempt > 0 {
+            let wait = match attempt {
+                1 => 2,
+                2 => 5,
+                3 => 15,
+                4 => 30,
+                _ => 60,
+            };
             tokio::time::sleep(Duration::from_secs(wait)).await;
         }
         match fetch_live_trains(&client).await {
@@ -73,7 +81,10 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
                 let _ = inputs.send(Input::TrainSnapshot(passenger));
                 return;
             }
-            Err(error) => eprintln!("digitraffic-trains snapshot: {error}"),
+            Err(error) => {
+                attempt = attempt.saturating_add(1);
+                eprintln!("digitraffic-trains snapshot: {error}");
+            }
         }
     }
 }
@@ -112,19 +123,24 @@ fn match_rows(stations: &[&str], rows: &[Row]) -> (Vec<StopEvent>, Vec<Option<Pr
     let mut events = Vec::new();
     let mut predictions: Vec<Option<Prediction>> = vec![None; stations.len()];
     let mut has_departure = vec![false; stations.len()];
+    let mut cancelled_rows = vec![0u8; stations.len()];
+    let mut active_rows = vec![0u8; stations.len()];
     let mut cursor = 0;
 
-    for row in rows.iter().filter(|row| row.commercial_stop == Some(true)) {
+    for row in rows {
         let is_departure = match row.kind.as_str() {
             "ARRIVAL" => false,
             "DEPARTURE" => true,
             _ => continue,
         };
-        let position = if is_departure
+        let is_matching_previous_departure = is_departure
             && cursor > 0
             && !has_departure[cursor - 1]
-            && stations[cursor - 1] == row.station_short_code
-        {
+            && stations[cursor - 1] == row.station_short_code;
+        if row.commercial_stop != Some(true) && !is_matching_previous_departure {
+            continue;
+        }
+        let position = if is_matching_previous_departure {
             cursor - 1
         } else {
             let Some(offset) = stations[cursor..]
@@ -142,10 +158,10 @@ fn match_rows(stations: &[&str], rows: &[Row]) -> (Vec<StopEvent>, Vec<Option<Pr
         }
 
         if row.cancelled {
-            let entry = predictions[position].get_or_insert_with(Prediction::default);
-            entry.is_skipped = true;
+            cancelled_rows[position] = cancelled_rows[position].saturating_add(1);
             continue;
         }
+        active_rows[position] = active_rows[position].saturating_add(1);
         if let Some(actual) = row.actual_time.as_deref().and_then(parse_time) {
             events.push(StopEvent {
                 position,
@@ -163,6 +179,13 @@ fn match_rows(stations: &[&str], rows: &[Row]) -> (Vec<StopEvent>, Vec<Option<Pr
             } else {
                 entry.arrival = Some(estimate);
             }
+        }
+    }
+
+    for position in 0..stations.len() {
+        if cancelled_rows[position] > 0 && active_rows[position] == 0 {
+            let entry = predictions[position].get_or_insert_with(Prediction::default);
+            entry.is_skipped = true;
         }
     }
 

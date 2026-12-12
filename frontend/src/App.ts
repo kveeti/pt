@@ -2,8 +2,9 @@ import { Command, Mount, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Schema } from "effect"
 import { AppRoute } from "./routes.ts"
+import { DebugPanel } from "./DebugPanel.ts"
 import { Area, AreaSheet, nextStopIndex, Sheet, SelectionPanel, StopPanel, TripPanel } from "./SelectionPanel.ts"
-import { Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
+import { DebugStats, Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
 
 const MODE_LABELS: Record<Mode, string> = {
   bus: "Bus",
@@ -17,12 +18,17 @@ const AppMessage = UiSchema.TaggedEnum({
   ClickedMode: { mode: Mode },
   ChangedRoute: { route: AppRoute },
   TappedMap: { route: AppRoute },
-  ChangedVehicle: { vehicle: SelectedVehicle },
+  ChangedVehicle: { vehicle: Schema.NullOr(SelectedVehicle) },
+  Focused: {},
   ChangedArea: { area: Area },
   ChangedStopPanel: { panel: StopPanel },
   ChangedTripPanel: { panel: TripPanel },
+  ChangedDebug: { debug: DebugStats },
   ClickedFilters: {},
-  ClickedLocate: {}
+  ClickedLocate: {},
+  ClickedDebug: {},
+  ClickedDebugTiles: {},
+  ClickedDebugReset: {}
 })
 
 const panelOf = (route: AppRoute) =>
@@ -49,7 +55,11 @@ export const App = Html.component({
     area: Schema.NullOr(Area),
     stopPanel: Schema.NullOr(StopPanel),
     tripPanel: Schema.NullOr(TripPanel),
-    locateCount: Schema.Number
+    locateCount: Schema.Number,
+    isDebugOpen: Schema.Boolean,
+    isShowingDebugTiles: Schema.Boolean,
+    debugResetCount: Schema.Number,
+    debug: Schema.NullOr(DebugStats)
   }),
   message: AppMessage
 }).make({
@@ -62,7 +72,11 @@ export const App = Html.component({
     area: null,
     stopPanel: null,
     tripPanel: null,
-    locateCount: 0
+    locateCount: 0,
+    isDebugOpen: false,
+    isShowingDebugTiles: false,
+    debugResetCount: 0,
+    debug: null
   }),
   update: {
     ClickedMode: ($, { mode }) => $.evolve({ modes: (modes) => toggle(modes, mode) }),
@@ -76,11 +90,16 @@ export const App = Html.component({
       $.evolve({ route, isFocusing: true, isFiltersOpen: false })
         .run(Router.push(AppRoute, route).pipe(Command.asNoop)),
     ChangedVehicle: ($, { vehicle }) => $.evolve({ vehicle }),
+    Focused: ($) => $.evolve({ isFocusing: false }),
     ChangedArea: ($, { area }) => $.evolve({ area }),
     ChangedStopPanel: ($, { panel }) => $.evolve({ stopPanel: panel }),
     ChangedTripPanel: ($, { panel }) => $.evolve({ tripPanel: panel }),
+    ChangedDebug: ($, { debug }) => $.evolve({ debug }),
     ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen }),
-    ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1 })
+    ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1 }),
+    ClickedDebug: ($) => $.evolve({ isDebugOpen: (isOpen) => !isOpen }),
+    ClickedDebugTiles: ($) => $.evolve({ isShowingDebugTiles: (isShowing) => !isShowing }),
+    ClickedDebugReset: ($) => $.evolve({ debugResetCount: (count) => count + 1 })
   },
   subscriptions: ({ model }) => [
     Router.subscription(AppRoute, model.route, (route) => AppMessage.ChangedRoute({ route }))
@@ -96,27 +115,20 @@ export const App = Html.component({
     const stopIds = trip?.value?.stops.map((stop) => stop.id) ?? []
     const nextIndex = trip === null ? -1 : nextStopIndex(trip)
     const passedCount = nextIndex === -1 ? stopIds.length : nextIndex
-    const lines = model.area?.lines ?? []
-    const departures = model.stopPanel !== null && model.stopPanel.key === panel?.key ? model.stopPanel.value?.departures ?? [] : []
-    const listedDepartures = route._tag === "Home"
-      ? lines.flatMap((line) => line.departures)
-      : route._tag === "Stop"
-      ? departures.filter((departure) => !departure.isPassed)
-      : []
-    const labeledIds = listedDepartures.flatMap((departure) => departure.vehicle === null ? [] : [departure.vehicle])
-      .concat(route._tag === "Home" ? lines.flatMap((line) => line.leaving) : [])
     return h.main(
       h.div.class("map").onMount(
         ShowVehicles({
           modes: model.modes,
           selectedId,
-          labeledIds,
           isShowingArea: route._tag === "Home",
           focusId: model.isFocusing ? selectedId : null,
           tripRoute: trip?.value?.shape ? { shape: trip.value.shape, mode: trip.value.mode } : null,
           routeStopIds: stopIds.slice(passedCount),
           passedStopIds: stopIds.slice(0, passedCount),
           locateCount: model.locateCount,
+          isDebugOpen: model.isDebugOpen,
+          isShowingDebugTiles: model.isShowingDebugTiles,
+          debugResetCount: model.debugResetCount,
           panel
         }).pipe(
           Mount.map((event) => {
@@ -129,16 +141,29 @@ export const App = Html.component({
                 return AppMessage.TappedMap({ route: AppRoute.Home() })
               case "ChangedVehicle":
                 return AppMessage.ChangedVehicle({ vehicle: event.vehicle })
+              case "Focused":
+                return AppMessage.Focused()
               case "ChangedArea":
                 return AppMessage.ChangedArea({ area: event.area })
               case "ChangedStopPanel":
                 return AppMessage.ChangedStopPanel({ panel: event.panel })
               case "ChangedTripPanel":
                 return AppMessage.ChangedTripPanel({ panel: event.panel })
+              case "ChangedDebug":
+                return AppMessage.ChangedDebug({ debug: event.debug })
             }
           })
         )
       ),
+      DebugPanel(h, {
+        isOpen: model.isDebugOpen,
+        isShowingTiles: model.isShowingDebugTiles,
+        resetCount: model.debugResetCount,
+        stats: model.debug,
+        onToggle: AppMessage.ClickedDebug(),
+        onToggleTiles: AppMessage.ClickedDebugTiles(),
+        onReset: AppMessage.ClickedDebugReset()
+      }),
       h.button
         .class(model.isFiltersOpen ? "locate is-hidden" : "locate")
         .attrs({ type: "button", "aria-label": "Show my location" })
@@ -195,7 +220,7 @@ export const App = Html.component({
           )
         )
       ),
-      route._tag !== "NotFound" && h.div
+      h.div
         .class("sheet")
         .onMount(Sheet({ key: AppRoute.print(route), isOpening: route._tag !== "Home" }))
         .children(
@@ -205,6 +230,17 @@ export const App = Html.component({
             h.div.class("sheet-content").key(AppRoute.print(route)).children(
               route._tag === "Home"
                 ? AreaSheet(h, model.area)
+                : route._tag === "NotFound"
+                ? h.section.class("panel").children(
+                  h.header.class("panel-header").children(
+                    h.h2.class("panel-trip-title").children("Not found"),
+                    h.a
+                      .class("panel-close")
+                      .attrs({ href: AppRoute.Home.href(), "aria-label": "Home" })
+                      .children("×")
+                  ),
+                  h.p.class("panel-empty").children("This page does not exist.")
+                )
                 : SelectionPanel(h, {
                   route,
                   key: panel?.key ?? "",

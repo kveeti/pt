@@ -92,10 +92,10 @@ pub enum VehicleStopStatus {
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct Position {
-    #[prost(float, tag = "1")]
-    latitude: f32,
-    #[prost(float, tag = "2")]
-    longitude: f32,
+    #[prost(float, optional, tag = "1")]
+    latitude: Option<f32>,
+    #[prost(float, optional, tag = "2")]
+    longitude: Option<f32>,
     #[prost(float, optional, tag = "3")]
     bearing: Option<f32>,
     #[prost(float, optional, tag = "5")]
@@ -183,6 +183,9 @@ pub fn parse_hsl(topic: &str, payload: &[u8]) -> Option<Input> {
 
 pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
     let parts: Vec<&str> = topic.split('/').collect();
+    if parts.len() < 10 {
+        return None;
+    }
     let city = parts.get(3)?.to_lowercase();
     let mode = match *parts.get(6)? {
         "" => "bus".to_string(),
@@ -191,9 +194,17 @@ pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
     };
     let route = parts.get(parts.len().checked_sub(3)?)?;
     let message = <FeedMessage as prost::Message>::decode(payload).ok()?;
-    let sent_at = message.header.and_then(|header| header.timestamp);
-    let vehicle = message.entity.into_iter().next()?.vehicle?;
+    let sent_at = message
+        .header
+        .and_then(|header| header.timestamp)
+        .filter(|&t| t > 0);
+    let vehicle = message
+        .entity
+        .into_iter()
+        .find_map(|entity| entity.vehicle)?;
     let position = vehicle.position?;
+    let lat: f64 = position.latitude?.into();
+    let lon: f64 = position.longitude?.into();
     let number = vehicle.vehicle?.id?;
     let start_date = vehicle
         .trip
@@ -212,17 +223,19 @@ pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
         city,
         mode,
         route: route.to_string(),
-        lat: position.latitude.into(),
-        lon: position.longitude.into(),
-        time: vehicle.timestamp.or(sent_at)?,
+        lat,
+        lon,
+        time: vehicle.timestamp.filter(|&t| t > 0).or(sent_at)?,
         speed: position.speed.map(f64::from),
         heading: position.bearing.map(f64::from),
         acceleration: None,
         is_door_open: None,
-        is_at_stop: Some(matches!(
-            stop_status,
-            Some(VehicleStopStatus::IncomingAt | VehicleStopStatus::StoppedAt)
-        )),
+        is_at_stop: stop_status.map(|status| {
+            matches!(
+                status,
+                VehicleStopStatus::IncomingAt | VehicleStopStatus::StoppedAt
+            )
+        }),
         trip: vehicle.trip,
         stop_sequence: vehicle.current_stop_sequence,
         stop_status,
@@ -252,6 +265,8 @@ pub async fn follow(
                 for &topic in topics {
                     if let Err(error) = client.subscribe(topic, QoS::AtMostOnce).await {
                         eprintln!("{name}: subscribe {topic} failed: {error}");
+                        let _ = client.disconnect().await;
+                        break;
                     }
                 }
             }

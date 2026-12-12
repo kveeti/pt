@@ -18,7 +18,7 @@ use chrono_tz::Europe::Helsinki;
 use gtfs::{Network, SOURCES, Source};
 use live::Input;
 use reqwest::header::{HeaderMap, HeaderValue};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use wtransport::endpoint::IncomingSession;
 use wtransport::endpoint::endpoint_side::Server;
 use wtransport::tls::Sha256DigestFmt;
@@ -26,6 +26,9 @@ use wtransport::{Endpoint, Identity, ServerConfig};
 
 const DEFAULT_WEBTRANSPORT_PORT: u16 = 8433;
 const DEFAULT_PORT: u16 = 8000;
+const MAX_CLIENTS: usize = 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const HSL_TU_MAX_PACKET_SIZE: usize = 4 * 1024 * 1024;
 const RELOAD_TIME: NaiveTime = NaiveTime::from_hms_opt(4, 0, 0).unwrap();
 const RELOAD_MARGIN: Duration = Duration::from_secs(10 * 60);
 const RELOAD_RETRY: Duration = Duration::from_secs(10 * 60);
@@ -34,9 +37,14 @@ pub const CLIENT_NAME: &str = if cfg!(debug_assertions) { "pt.veetik.com-dev" } 
 async fn serve_client(
     incoming: IncomingSession,
     inputs: mpsc::UnboundedSender<Input>,
+    network: watch::Receiver<Arc<Network>>,
 ) -> anyhow::Result<()> {
-    let connection = incoming.await?.accept().await?;
-    live::serve(connection, inputs).await
+    let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        incoming.await?.accept().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
+    live::serve(connection, inputs, network).await
 }
 
 async fn download(client: &reqwest::Client, source: &Source) -> anyhow::Result<()> {
@@ -51,6 +59,17 @@ async fn download(client: &reqwest::Client, source: &Source) -> anyhow::Result<(
     let temporary = format!("{path}.tmp");
     tokio::fs::create_dir_all("gtfs").await?;
     tokio::fs::write(&temporary, bytes).await?;
+    let check_path = temporary.clone();
+    let is_valid_zip = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let file = std::fs::File::open(&check_path)?;
+        let _archive = zip::ZipArchive::new(file)?;
+        Ok(())
+    })
+    .await?;
+    if let Err(error) = is_valid_zip {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error);
+    }
     tokio::fs::rename(&temporary, path).await?;
     Ok(())
 }
@@ -62,7 +81,7 @@ fn load_network() -> anyhow::Result<Network> {
     let network = Network::new(today, fresh_until)?;
     eprintln!(
         "loaded {} shapes and timetable in {:?}",
-        network.prepared_shapes.len(),
+        network.delta_shapes.len(),
         started_at.elapsed()
     );
     Ok(network)
@@ -89,16 +108,22 @@ fn webtransport_config(port: u16) -> anyhow::Result<(ServerConfig, String)> {
     Ok((config, details))
 }
 
-fn until_reload() -> Duration {
+fn next_reload_at() -> chrono::DateTime<chrono_tz::Tz> {
     let now = Utc::now().with_timezone(&Helsinki);
     let mut next = now.date_naive().and_time(RELOAD_TIME);
-    if next <= now.naive_local() {
+    if next <= now.naive_local() + chrono::TimeDelta::seconds(60) {
         next = next + Days::new(1);
     }
     Helsinki
         .from_local_datetime(&next)
         .earliest()
-        .and_then(|next| (next - now).to_std().ok())
+        .unwrap_or_else(|| now + chrono::TimeDelta::hours(1))
+}
+
+fn until_reload() -> Duration {
+    let now = Utc::now().with_timezone(&Helsinki);
+    (next_reload_at() - now)
+        .to_std()
         .unwrap_or(Duration::from_secs(60 * 60))
 }
 
@@ -116,14 +141,16 @@ fn rotate_certificate(
 async fn reload_network(
     client: &reqwest::Client,
     network: &watch::Sender<Arc<Network>>,
+    inputs: &mpsc::UnboundedSender<Input>,
 ) -> anyhow::Result<()> {
     for source in &SOURCES {
         if let Err(error) = download(client, source).await {
             eprintln!("{}: {error}, keeping old timetable", source.id);
         }
     }
-    let loaded = tokio::task::spawn_blocking(load_network).await??;
-    network.send_replace(Arc::new(loaded));
+    let loaded = Arc::new(tokio::task::spawn_blocking(load_network).await??);
+    network.send_replace(loaded.clone());
+    let _ = inputs.send(Input::Reset(loaded));
     Ok(())
 }
 
@@ -136,6 +163,8 @@ async fn main() -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .user_agent(CLIENT_NAME)
         .default_headers(headers)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
         .build()?;
     for source in &SOURCES {
         if !Path::new(&source.gtfs_path()).exists() {
@@ -174,7 +203,7 @@ async fn main() -> anyhow::Result<()> {
         "hsl-trip-updates",
         "pred.rt.hsl.fi",
         &["gtfsrt/v2/fi/hsl/tu"],
-        feeds::DEFAULT_MAX_PACKET_SIZE,
+        HSL_TU_MAX_PACKET_SIZE,
         realtime::parse_hsl_trip_updates,
         inputs.clone(),
     ));
@@ -204,25 +233,40 @@ async fn main() -> anyhow::Result<()> {
     let reload_inputs = inputs.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(until_reload()).await;
+            let target = next_reload_at();
+            loop {
+                let now = Utc::now().with_timezone(&Helsinki);
+                match (target - now).to_std() {
+                    Ok(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
+                    _ => break,
+                }
+            }
             let rotated =
                 rotate_certificate(&reload_endpoint, &webtransport_sender, webtransport_port);
             if let Err(error) = rotated {
                 eprintln!("certificate: {error}");
             }
-            while let Err(error) = reload_network(&client, &network_sender).await {
+            while let Err(error) = reload_network(&client, &network_sender, &reload_inputs).await {
                 eprintln!("reload: {error}, retrying in {RELOAD_RETRY:?}");
                 tokio::time::sleep(RELOAD_RETRY).await;
             }
             tokio::spawn(trains::load_snapshot(client.clone(), reload_inputs.clone()));
         }
     });
+    let wt_network = network.clone();
+    let client_limit = Arc::new(Semaphore::new(MAX_CLIENTS));
     tokio::spawn(async move {
         loop {
             let incoming = endpoint.accept().await;
+            let Ok(permit) = client_limit.clone().try_acquire_owned() else {
+                eprintln!("client: max concurrent connections reached");
+                continue;
+            };
             let inputs = inputs.clone();
+            let wt_network = wt_network.clone();
             tokio::spawn(async move {
-                if let Err(error) = serve_client(incoming, inputs).await {
+                let _permit = permit;
+                if let Err(error) = serve_client(incoming, inputs, wt_network).await {
                     eprintln!("client: {error}");
                 }
             });
