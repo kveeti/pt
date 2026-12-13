@@ -14,6 +14,7 @@ import {
   resetArrowBatch,
   resetRectBatch,
   resetTextBatch,
+  type RectBatch,
   worldX,
   worldY
 } from "./MapRenderer.ts"
@@ -293,6 +294,9 @@ const FOCUS_MIN_ZOOM_MOBILE = 15
 const FOCUS_MIN_ZOOM_WIDE = 14.5
 const PAIR_FRAME_MIN_METERS = 40
 const PAIR_FRAME_MAX_METERS = 4000
+const PAIR_FRAME_MARGIN_RATIO = 0.25
+const PAIR_FRAME_MIN_MARGIN = 96
+const PANEL_WIDTH_PIXELS = 372
 const TOUCHPAD_GESTURE_GAP_MS = 400
 const TOUCHPAD_MAX_FIRST_DELTA = 50
 const PINCH_ZOOM_PER_DELTA = 0.02
@@ -434,7 +438,12 @@ const RING_WIDTH = 1
 const AT_STOP_RING_WIDTH = 3
 const RING_FADE_SECONDS = 0.3
 const TAP_RADIUS_PIXELS = 12
-const SELECTED_HALO_PIXELS = 7
+const SELECTION_RING_GAP_PIXELS = 3
+const SELECTION_RING_WIDTH = 3
+const SELECTION_OUTLINE_PIXELS = 2
+const PING_DELAY_MS = 500
+const PING_MS = 1000
+const PING_GROW_PIXELS = 52
 const BUNDLE_SPLIT_GAP_PIXELS = 12
 const BUNDLE_SLIDE_MS = 300
 const BUNDLE_ROW_LENGTH = 5
@@ -1253,6 +1262,8 @@ export const ShowVehicles = Mount.makeStream(
       let passedStops = new Set(args.passedStopIds)
       let stopsVersion = 0
       let focusedId: string | null = null
+      let ping: { readonly id: string; readonly startedAt: number } | null = null
+      let selectedStopMarks: Array<{ readonly wx: number; readonly wy: number; readonly ox: number; readonly oy: number; readonly halfW: number; readonly halfH: number }> = []
       const vehicles = new Map<string, TrackedVehicle>()
       type ShapeEntry = Shape | "loading" | "missing"
       const shapes = new Map<string, ShapeEntry>()
@@ -2390,7 +2401,8 @@ export const ShowVehicles = Mount.makeStream(
       const stopCodeBatch = createTextBatch(256)
       const stopNameBatch = createTextBatch(256)
       const locationAccuracyBatch = createRectBatch(4)
-      const selectedBatch = createRectBatch(4)
+      const selectedStopBatch = createRectBatch(4)
+      const selectedVehicleBatch = createRectBatch(4)
       const circleBatch = createRectBatch(256)
       const arrowBatch = createArrowBatch(256)
       const pillRectBatch = createRectBatch(128)
@@ -2528,6 +2540,7 @@ export const ShowVehicles = Mount.makeStream(
             if (
               zoom < REGIONAL_OVERVIEW_MAX_ZOOM &&
               !wasActiveStopSlide &&
+              ping === null &&
               !filters.isFollowing &&
               shownLocation === null &&
               (filters.focusId === null || filters.focusId === focusedId)
@@ -2563,9 +2576,15 @@ export const ShowVehicles = Mount.makeStream(
               const context = filters.focusContextId !== null && filters.focusContextId !== filters.focusId
                 ? resolvePoint(filters.focusContextId)
                 : null
+              const placeOf = (id: string) => id.startsWith("place:") ? id : trackedStops.get(id)?.place ?? id
+              const isSamePlace = filters.focusContextId !== null && placeOf(filters.focusId) === placeOf(filters.focusContextId)
               const pairDist = context !== null ? metersBetweenPoints(center, context) : 0
-              if (context !== null && pairDist >= PAIR_FRAME_MIN_METERS && pairDist <= PAIR_FRAME_MAX_METERS) {
+              if (context !== null && !isSamePlace && pairDist >= PAIR_FRAME_MIN_METERS && pairDist <= PAIR_FRAME_MAX_METERS) {
+                if (!reducedMotion.matches) ping = { id: filters.focusId, startedAt: now + PING_DELAY_MS }
                 const isWide = mapWidth >= WIDE_MIN_WIDTH
+                const panelWidth = isWide ? PANEL_WIDTH_PIXELS : 0
+                const marginX = Math.max(PAIR_FRAME_MIN_MARGIN, (mapWidth - panelWidth) * PAIR_FRAME_MARGIN_RATIO)
+                const marginY = Math.max(PAIR_FRAME_MIN_MARGIN, mapHeight * PAIR_FRAME_MARGIN_RATIO)
                 map.fitBounds(
                   [
                     [Math.min(center[0], context[0]), Math.min(center[1], context[1])],
@@ -2573,10 +2592,10 @@ export const ShowVehicles = Mount.makeStream(
                   ],
                   {
                     padding: {
-                      top: 72,
-                      right: 56,
-                      bottom: isWide ? 72 : 56,
-                      left: isWide ? 404 : 56
+                      top: marginY,
+                      right: marginX,
+                      bottom: marginY,
+                      left: panelWidth + marginX
                     },
                     maxZoom: Math.max(zoom, focusMinZoom()),
                     duration: 500
@@ -2586,6 +2605,28 @@ export const ShowVehicles = Mount.makeStream(
                 map.easeTo({ center, zoom: Math.max(zoom, focusMinZoom()) })
               }
             }
+          }
+
+          if (ping !== null && (ping.id !== filters.selectedId || now > ping.startedAt + PING_MS)) {
+            ping = null
+          }
+          const selectionColors = darkScheme.matches ? DARK_STOP_COLORS : LIGHT_STOP_COLORS
+          const [selectionR, selectionG, selectionB] = selectionColors.selectedFill
+          const [outlineR, outlineG, outlineB] = selectionColors.outline
+          const pushRing = (batch: RectBatch, wx: number, wy: number, ox: number, oy: number, halfW: number, halfH: number, gap: number, alpha: number) => {
+            const ringW = halfW + gap + SELECTION_RING_WIDTH
+            const ringH = halfH + gap + SELECTION_RING_WIDTH
+            const outer = SELECTION_OUTLINE_PIXELS
+            pushRect(batch, wx, wy, ox, oy, ringW + outer, ringH + outer, ringH + outer, SELECTION_RING_WIDTH + 2 * outer, 0, 0, 0, 0, outlineR / 255, outlineG / 255, outlineB / 255, alpha)
+            pushRect(batch, wx, wy, ox, oy, ringW, ringH, ringH, SELECTION_RING_WIDTH, 0, 0, 0, 0, selectionR / 255, selectionG / 255, selectionB / 255, alpha)
+          }
+          const pushSelectionRing = (batch: RectBatch, wx: number, wy: number, ox: number, oy: number, halfW: number, halfH: number) => {
+            pushRing(batch, wx, wy, ox, oy, halfW, halfH, SELECTION_RING_GAP_PIXELS, 1)
+            if (ping === null) return
+            const t = (now - ping.startedAt) / PING_MS
+            if (t < 0 || t > 1) return
+            const grow = PING_GROW_PIXELS * (1 - (1 - t) ** 3)
+            pushRing(batch, wx, wy, ox, oy, halfW, halfH, SELECTION_RING_GAP_PIXELS + grow, 1 - t)
           }
 
           const cam = getCameraView()
@@ -2611,7 +2652,8 @@ export const ShowVehicles = Mount.makeStream(
           resetTextBatch(pillTextBatch, cam.centerWx, cam.centerWy)
           resetRectBatch(fadingPillRectBatch, cam.centerWx, cam.centerWy)
           resetTextBatch(fadingPillTextBatch, cam.centerWx, cam.centerWy)
-          resetRectBatch(selectedBatch, cam.centerWx, cam.centerWy)
+          resetRectBatch(selectedStopBatch, cam.centerWx, cam.centerWy)
+          resetRectBatch(selectedVehicleBatch, cam.centerWx, cam.centerWy)
 
           const nextCircles: Array<CircleHit> = []
           const nextPills: Array<PillHit> = []
@@ -2689,8 +2731,7 @@ export const ShowVehicles = Mount.makeStream(
               nextCircles.push({ id, wx, wy, ox, oy })
 
               if (id === filters.selectedId) {
-                const haloR = MARKER_RADIUS + SELECTED_HALO_PIXELS
-                pushRect(selectedBatch, wx, wy, ox, oy, haloR, haloR, haloR, 0, cr, cg, cb, 90 / 255, 0, 0, 0, 0)
+                pushSelectionRing(selectedVehicleBatch, wx, wy, ox, oy, MARKER_RADIUS, MARKER_RADIUS)
               }
 
               if (heading !== null) {
@@ -2986,6 +3027,7 @@ export const ShowVehicles = Mount.makeStream(
           const nextStopHits: Array<StopHit> | null = needsStopRebuild ? [] : null
 
           if (needsStopRebuild) {
+            selectedStopMarks = []
             resetArrowBatch(stopArrowBatch, stopAnchorWx, stopAnchorWy)
             resetRectBatch(stopDotBatch, stopAnchorWx, stopAnchorWy)
             resetRectBatch(stopRectBatch, stopAnchorWx, stopAnchorWy)
@@ -3174,6 +3216,7 @@ export const ShowVehicles = Mount.makeStream(
               )
             }
             nextStopHits!.push({ id: stop.id, isLabel: false, wx, wy, ox, oy, halfW, halfH })
+            if (isSelected) selectedStopMarks.push({ wx, wy, ox, oy, halfW, halfH })
           }
 
           if (needsStopRebuild) {
@@ -3190,7 +3233,8 @@ export const ShowVehicles = Mount.makeStream(
                 const bottom = p.relY + p.item.offset[1] + p.halfHeight
                 stopIconBoxes!.push({ left, right, top, bottom })
                 const { item, relX, relY } = p
-                const priority = STOP_LABEL_PRIORITY[item.stop.mode ?? "bus"] ?? 1
+                const isSelectedStop = item.stop.id === filters.selectedId || item.place === filters.selectedId
+                const priority = isSelectedStop ? Number.MAX_SAFE_INTEGER : STOP_LABEL_PRIORITY[item.stop.mode ?? "bus"] ?? 1
                 let boxes = placeBoxes!.get(item.place)
                 if (boxes === undefined) {
                   boxes = []
@@ -3301,9 +3345,7 @@ export const ShowVehicles = Mount.makeStream(
               })
 
               if (tracked.vehicle.id === filters.selectedId) {
-                const haloW = placement.halfWidth + SELECTED_HALO_PIXELS
-                const haloH = placement.halfHeight + SELECTED_HALO_PIXELS
-                pushRect(selectedBatch, wx, wy, ox, oy, haloW, haloH, haloH, 0, cr, cg, cb, 90 / 255, 0, 0, 0, 0)
+                pushSelectionRing(selectedVehicleBatch, wx, wy, ox, oy, placement.halfWidth, placement.halfHeight)
               }
 
               if (heading !== null) {
@@ -3492,6 +3534,9 @@ export const ShowVehicles = Mount.makeStream(
           }
 
           const atlasResetThisFrame = renderer.atlasGeneration !== atlasGenStart
+          for (const mark of selectedStopMarks) {
+            pushSelectionRing(selectedStopBatch, mark.wx, mark.wy, mark.ox, mark.oy, mark.halfW, mark.halfH)
+          }
           if (atlasResetThisFrame) {
             staticStopRenderKey = ""
           }
@@ -3502,7 +3547,8 @@ export const ShowVehicles = Mount.makeStream(
           pillTextBatch.version++
           fadingPillRectBatch.version++
           fadingPillTextBatch.version++
-          selectedBatch.version++
+          selectedStopBatch.version++
+          selectedVehicleBatch.version++
           locationAccuracyBatch.version++
           locationDotBatch.version++
 
@@ -3516,13 +3562,14 @@ export const ShowVehicles = Mount.makeStream(
           renderer.drawRects(stopRectBatch, cam, stopLayerOpacity)
           if (!atlasResetThisFrame) renderer.drawTexts(stopCodeBatch, cam, stopLayerOpacity)
           renderer.drawRects(locationAccuracyBatch, cam, 1)
-          renderer.drawRects(selectedBatch, cam, 1)
+          renderer.drawRects(selectedStopBatch, cam, 1)
           renderer.drawRects(circleBatch, cam, 1)
           renderer.drawArrows(arrowBatch, cam)
           renderer.drawRects(pillRectBatch, cam, 1, true)
           if (!atlasResetThisFrame) renderer.drawTexts(pillTextBatch, cam, 1, true)
           renderer.drawRects(fadingPillRectBatch, cam, 1, false)
           if (!atlasResetThisFrame) renderer.drawTexts(fadingPillTextBatch, cam, 1, false)
+          renderer.drawRects(selectedVehicleBatch, cam, 1)
           renderer.drawRects(locationDotBatch, cam, 1)
 
           const drawElapsed = performance.now() - drawStartedAt

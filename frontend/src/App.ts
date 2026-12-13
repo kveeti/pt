@@ -16,7 +16,7 @@ const MODE_LABELS: Record<Mode, string> = {
 
 const AppMessage = UiSchema.TaggedEnum({
   ClickedMode: { mode: Mode },
-  ChangedRoute: { route: AppRoute },
+  ChangedRoute: { route: AppRoute, isHistory: Schema.Boolean },
   TappedMap: { route: AppRoute },
   ChangedVehicle: { vehicle: Schema.NullOr(SelectedVehicle) },
   Focused: {},
@@ -110,7 +110,7 @@ export const App = Html.component({
   }),
   update: {
     ClickedMode: ($, { mode }) => $.evolve({ modes: (modes) => toggle(modes, mode) }),
-    ChangedRoute: ($, { route }) => {
+    ChangedRoute: ($, { route, isHistory }) => {
       if (AppRoute.print(route) === AppRoute.print($.model.route)) {
         return $.model
       }
@@ -125,7 +125,7 @@ export const App = Html.component({
         route,
         sheetKey: nextSheetKey($.model, route),
         isFocusing: true,
-        focusContextId: isSameEntity ? null : prevSelectedId,
+        focusContextId: isSameEntity || isHistory ? null : prevSelectedId,
         isFollowing: false
       })
     },
@@ -156,7 +156,7 @@ export const App = Html.component({
     ClickedDebugReset: ($) => $.evolve({ debugResetCount: (count) => count + 1 })
   },
   subscriptions: ({ model }) => [
-    Router.subscription(AppRoute, model.route, (route) => AppMessage.ChangedRoute({ route }))
+    Router.subscription(AppRoute, model.route, (route, location) => AppMessage.ChangedRoute({ route, isHistory: location.action === "pop" }))
   ],
   view: (h, model) => {
     const { route } = model
