@@ -94,6 +94,7 @@ pub enum Input {
 }
 
 type TileDatagrams = HashMap<String, Vec<Vec<u8>>>;
+type TileRecords = HashMap<String, Vec<u8>>;
 
 #[derive(Clone)]
 pub struct VehicleMeta {
@@ -115,8 +116,8 @@ struct PanelSnapshot {
 pub struct Joined {
     ticks: broadcast::Receiver<Arc<Tick>>,
     panel_snapshot: Arc<PanelSnapshot>,
-    regional_overview: Arc<TileDatagrams>,
-    wide_overview: Arc<TileDatagrams>,
+    regional_overview: Arc<TileRecords>,
+    wide_overview: Arc<TileRecords>,
     vehicle_metas: Arc<VehicleMetas>,
 }
 
@@ -271,8 +272,8 @@ pub struct Tick {
     regional_updated: bool,
     wide_updated: bool,
     panel_updated: bool,
-    regional_overview: Arc<TileDatagrams>,
-    wide_overview: Arc<TileDatagrams>,
+    regional_overview: Arc<TileRecords>,
+    wide_overview: Arc<TileRecords>,
     details: TileDatagrams,
     vehicle_details: HashMap<String, (String, Vec<u8>)>,
     panel_snapshot: Arc<PanelSnapshot>,
@@ -291,8 +292,8 @@ struct Live {
     vehicle_metas: Arc<VehicleMetas>,
     details: HashMap<String, Vec<Vec<u8>>>,
     vehicle_details: HashMap<String, (String, Vec<u8>)>,
-    regional_overview: Arc<TileDatagrams>,
-    wide_overview: Arc<TileDatagrams>,
+    regional_overview: Arc<TileRecords>,
+    wide_overview: Arc<TileRecords>,
     panel_seq: u64,
     panel_reset_dirty: bool,
     panel_dirty_trips: HashSet<TripIndex>,
@@ -1095,8 +1096,8 @@ fn is_vehicle_fresh(vehicle: &TrackedVehicle, now: Instant, default_fresh: Durat
 fn build_regional_overview(
     vehicles: &HashMap<u32, TrackedVehicle>,
     now: Instant,
-) -> TileDatagrams {
-    let mut by_tile: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+) -> TileRecords {
+    let mut by_tile = TileRecords::new();
     for (number, vehicle) in vehicles {
         if !is_vehicle_fresh(vehicle, now, OVERVIEW_FRESH) {
             continue;
@@ -1104,15 +1105,12 @@ fn build_regional_overview(
         by_tile
             .entry(tile_of(REGIONAL_OVERVIEW_ZOOM, vehicle.lon, vehicle.lat))
             .or_default()
-            .push(overview_record(*number, vehicle));
+            .extend(overview_record(*number, vehicle));
     }
     by_tile
-        .into_iter()
-        .map(|(tile, records)| (tile, pack(OVERVIEW_KIND, records.into_iter())))
-        .collect()
 }
 
-fn build_wide_overview(vehicles: &HashMap<u32, TrackedVehicle>, now: Instant) -> TileDatagrams {
+fn build_wide_overview(vehicles: &HashMap<u32, TrackedVehicle>, now: Instant) -> TileRecords {
     let cells_per_world =
         WIDE_TILE_PIXELS * 2f64.powi(WIDE_OVERVIEW_ZOOM as i32) / WIDE_CELL_PIXELS;
     let mut best: HashMap<(u64, u64, &str), (u32, &TrackedVehicle)> = HashMap::new();
@@ -1134,38 +1132,28 @@ fn build_wide_overview(vehicles: &HashMap<u32, TrackedVehicle>, now: Instant) ->
             })
             .or_insert((*number, vehicle));
     }
-    let mut by_tile: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    let mut by_tile = TileRecords::new();
     for (number, vehicle) in best.into_values() {
         by_tile
             .entry(tile_of(WIDE_OVERVIEW_ZOOM, vehicle.lon, vehicle.lat))
             .or_default()
-            .push(overview_record(number, vehicle));
+            .extend(overview_record(number, vehicle));
     }
     by_tile
-        .into_iter()
-        .map(|(tile, records)| (tile, pack(WIDE_OVERVIEW_KIND, records.into_iter())))
-        .collect()
 }
 
 fn info_json(number: u32, id: &str, info: &Info) -> String {
     serde_json::to_string(&(number, id, &info.mode, &info.route, &info.shape, &info.trip, info.status)).unwrap()
 }
 
-fn collect_infos_for_datagram(
-    datagram: &[u8],
+fn collect_infos(
+    records: &[u8],
+    record_len: usize,
     metas: &VehicleMetas,
     known: &mut HashMap<u32, u64>,
     out: &mut Vec<Arc<str>>,
 ) {
-    if datagram.len() <= 1 {
-        return;
-    }
-    let record_len = if datagram[0] == DETAIL_KIND {
-        DETAIL_RECORD_BYTES
-    } else {
-        OVERVIEW_RECORD_BYTES
-    };
-    for chunk in datagram[1..].chunks_exact(record_len) {
+    for chunk in records.chunks_exact(record_len) {
         let number = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
         if let Some(meta) = metas.get(&number)
             && known.get(&number).copied().unwrap_or(0) < meta.version
@@ -1399,6 +1387,40 @@ async fn write_control_line(stream: &mut SendStream, bytes: &[u8]) -> anyhow::Re
     Ok(())
 }
 
+struct OverviewRound {
+    infos: Vec<Arc<str>>,
+    records: Vec<u8>,
+}
+
+impl OverviewRound {
+    fn new(kind: u8) -> Self {
+        Self {
+            infos: Vec::new(),
+            records: vec![kind],
+        }
+    }
+
+    fn add(&mut self, records: &[u8], metas: &VehicleMetas, known: &mut HashMap<u32, u64>) {
+        collect_infos(records, OVERVIEW_RECORD_BYTES, metas, known, &mut self.infos);
+        self.records.extend_from_slice(records);
+    }
+
+    async fn send(&self, connection: &Connection) -> anyhow::Result<()> {
+        if self.records.len() <= 1 {
+            return Ok(());
+        }
+        tokio::time::timeout(STREAM_IO_TIMEOUT, async {
+            let mut send = connection.open_uni().await?.await?;
+            send.write_all(vehicles_json_line(&self.infos).as_bytes()).await?;
+            send.write_all(&self.records).await?;
+            send.finish().await?;
+            anyhow::Ok(())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("overview stream write timed out"))?
+    }
+}
+
 fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Result<()> {
     let max_size = connection.max_datagram_size().unwrap_or(MAX_DATAGRAM_BYTES);
     if datagram.len() <= max_size {
@@ -1413,16 +1435,11 @@ fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Resul
         return Ok(());
     }
     let kind = datagram[0];
-    let record_len = if kind == DETAIL_KIND {
-        DETAIL_RECORD_BYTES
-    } else {
-        OVERVIEW_RECORD_BYTES
-    };
-    let max_records = max_size.saturating_sub(1) / record_len;
+    let max_records = max_size.saturating_sub(1) / DETAIL_RECORD_BYTES;
     if max_records == 0 {
         return Ok(());
     }
-    let chunk_bytes = max_records * record_len;
+    let chunk_bytes = max_records * DETAIL_RECORD_BYTES;
     for chunk in datagram[1..].chunks(chunk_bytes) {
         let mut piece = Vec::with_capacity(1 + chunk.len());
         piece.push(kind);
@@ -1608,37 +1625,21 @@ pub async fn serve(
                 let panel_changed = request.panel != wanted.panel;
 
                 let mut pending_infos: Vec<Arc<str>> = Vec::new();
-                let mut overview_datagrams: Vec<&[u8]> = Vec::new();
+                let mut regional = OverviewRound::new(OVERVIEW_KIND);
+                let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
                 if request.overview.contains(WIDE_WILDCARD)
                     && !wanted.overview.contains(WIDE_WILDCARD)
                 {
-                    for datagrams in wide_overview.values() {
-                        for datagram in datagrams {
-                            collect_infos_for_datagram(
-                                datagram,
-                                &vehicle_metas,
-                                &mut known_infos,
-                                &mut pending_infos,
-                            );
-                            overview_datagrams.push(datagram.as_slice());
-                        }
+                    for records in wide_overview.values() {
+                        wide.add(records, &vehicle_metas, &mut known_infos);
                     }
                 }
                 for tile in request.overview.difference(&wanted.overview) {
-                    if tile == WIDE_WILDCARD {
-                        continue;
+                    if let Some(records) = regional_overview.get(tile) {
+                        regional.add(records, &vehicle_metas, &mut known_infos);
                     }
-                    let datagrams = regional_overview
-                        .get(tile)
-                        .or_else(|| wide_overview.get(tile));
-                    for datagram in datagrams.into_iter().flatten() {
-                        collect_infos_for_datagram(
-                            datagram,
-                            &vehicle_metas,
-                            &mut known_infos,
-                            &mut pending_infos,
-                        );
-                        overview_datagrams.push(datagram.as_slice());
+                    if let Some(records) = wide_overview.get(tile) {
+                        wide.add(records, &vehicle_metas, &mut known_infos);
                     }
                 }
 
@@ -1670,9 +1671,8 @@ pub async fn serve(
                     let vehicles_line = vehicles_json_line(&pending_infos);
                     write_control_line(&mut stream, vehicles_line.as_bytes()).await?;
                 }
-                for datagram in overview_datagrams {
-                    send_datagram_safe(&connection, datagram)?;
-                }
+                regional.send(&connection).await?;
+                wide.send(&connection).await?;
                 for datagram in &snapshot_datagrams {
                     send_datagram_safe(&connection, datagram)?;
                 }
@@ -1705,47 +1705,27 @@ pub async fn serve(
                                 pending_infos.push(meta.json.clone());
                             }
                         }
-                        let mut recovery_datagrams: Vec<&[u8]> = Vec::new();
-                        if !wanted.overview.is_empty() {
-                            if wanted.overview.contains(WIDE_WILDCARD) {
-                                for datagrams in joined.wide_overview.values() {
-                                    for datagram in datagrams {
-                                        collect_infos_for_datagram(
-                                            datagram,
-                                            &joined.vehicle_metas,
-                                            &mut known_infos,
-                                            &mut pending_infos,
-                                        );
-                                        recovery_datagrams.push(datagram.as_slice());
-                                    }
-                                }
+                        let mut regional = OverviewRound::new(OVERVIEW_KIND);
+                        let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
+                        if wanted.overview.contains(WIDE_WILDCARD) {
+                            for records in joined.wide_overview.values() {
+                                wide.add(records, &joined.vehicle_metas, &mut known_infos);
                             }
-                            for tile in &wanted.overview {
-                                if tile == WIDE_WILDCARD {
-                                    continue;
-                                }
-                                let datagrams = joined
-                                    .regional_overview
-                                    .get(tile)
-                                    .or_else(|| joined.wide_overview.get(tile));
-                                for datagram in datagrams.into_iter().flatten() {
-                                    collect_infos_for_datagram(
-                                        datagram,
-                                        &joined.vehicle_metas,
-                                        &mut known_infos,
-                                        &mut pending_infos,
-                                    );
-                                    recovery_datagrams.push(datagram.as_slice());
-                                }
+                        }
+                        for tile in &wanted.overview {
+                            if let Some(records) = joined.regional_overview.get(tile) {
+                                regional.add(records, &joined.vehicle_metas, &mut known_infos);
+                            }
+                            if let Some(records) = joined.wide_overview.get(tile) {
+                                wide.add(records, &joined.vehicle_metas, &mut known_infos);
                             }
                         }
                         if !pending_infos.is_empty() {
                             let vehicles_line = vehicles_json_line(&pending_infos);
                             write_control_line(&mut stream, vehicles_line.as_bytes()).await?;
                         }
-                        for datagram in recovery_datagrams {
-                            send_datagram_safe(&connection, datagram)?;
-                        }
+                        regional.send(&connection).await?;
+                        wide.send(&connection).await?;
                         (
                             ticks,
                             panel_snapshot,
@@ -1786,51 +1766,34 @@ pub async fn serve(
                     }
                 }
 
-                let mut outgoing_refs: Vec<&[u8]> = Vec::new();
-                if tick.regional_updated && !wanted.overview.is_empty() {
+                let mut regional = OverviewRound::new(OVERVIEW_KIND);
+                if tick.regional_updated {
                     for tile in &wanted.overview {
-                        for datagram in tick.regional_overview.get(tile).into_iter().flatten() {
-                            collect_infos_for_datagram(
-                                datagram,
-                                &tick.vehicle_metas,
-                                &mut known_infos,
-                                &mut pending_infos,
-                            );
-                            outgoing_refs.push(datagram.as_slice());
+                        if let Some(records) = tick.regional_overview.get(tile) {
+                            regional.add(records, &tick.vehicle_metas, &mut known_infos);
                         }
                     }
                 }
-                if tick.wide_updated && !wanted.overview.is_empty() {
+                let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
+                if tick.wide_updated {
                     if wanted.overview.contains(WIDE_WILDCARD) {
-                        for datagrams in tick.wide_overview.values() {
-                            for datagram in datagrams {
-                                collect_infos_for_datagram(
-                                    datagram,
-                                    &tick.vehicle_metas,
-                                    &mut known_infos,
-                                    &mut pending_infos,
-                                );
-                                outgoing_refs.push(datagram.as_slice());
-                            }
+                        for records in tick.wide_overview.values() {
+                            wide.add(records, &tick.vehicle_metas, &mut known_infos);
                         }
                     } else {
                         for tile in &wanted.overview {
-                            for datagram in tick.wide_overview.get(tile).into_iter().flatten() {
-                                collect_infos_for_datagram(
-                                    datagram,
-                                    &tick.vehicle_metas,
-                                    &mut known_infos,
-                                    &mut pending_infos,
-                                );
-                                outgoing_refs.push(datagram.as_slice());
+                            if let Some(records) = tick.wide_overview.get(tile) {
+                                wide.add(records, &tick.vehicle_metas, &mut known_infos);
                             }
                         }
                     }
                 }
+                let mut outgoing_refs: Vec<&[u8]> = Vec::new();
                 for tile in &wanted.tiles {
                     for datagram in tick.details.get(tile).into_iter().flatten() {
-                        collect_infos_for_datagram(
-                            datagram,
+                        collect_infos(
+                            &datagram[1..],
+                            DETAIL_RECORD_BYTES,
                             &tick.vehicle_metas,
                             &mut known_infos,
                             &mut pending_infos,
@@ -1845,8 +1808,9 @@ pub async fn serve(
                     });
                     let packed = pack(DETAIL_KIND, extra);
                     for datagram in &packed {
-                        collect_infos_for_datagram(
-                            datagram,
+                        collect_infos(
+                            &datagram[1..],
+                            DETAIL_RECORD_BYTES,
                             &tick.vehicle_metas,
                             &mut known_infos,
                             &mut pending_infos,
@@ -1861,6 +1825,8 @@ pub async fn serve(
                     let vehicles_line = vehicles_json_line(&pending_infos);
                     write_control_line(&mut stream, vehicles_line.as_bytes()).await?;
                 }
+                regional.send(&connection).await?;
+                wide.send(&connection).await?;
                 for datagram in outgoing_refs {
                     send_datagram_safe(&connection, datagram)?;
                 }
@@ -1928,14 +1894,10 @@ mod tests {
         }
     }
 
-    fn decoded_numbers(datagrams: &[Vec<u8>]) -> Vec<u32> {
-        datagrams
-            .iter()
-            .flat_map(|datagram| {
-                datagram[1..]
-                    .chunks_exact(24)
-                    .map(|chunk| u32::from_le_bytes(chunk[0..4].try_into().unwrap()))
-            })
+    fn decoded_numbers(records: &[u8]) -> Vec<u32> {
+        records
+            .chunks_exact(OVERVIEW_RECORD_BYTES)
+            .map(|chunk| u32::from_le_bytes(chunk[0..4].try_into().unwrap()))
             .collect()
     }
 
@@ -1956,7 +1918,6 @@ mod tests {
         assert_ne!(oulu_tile, helsinki_tile);
         assert_eq!(decoded_numbers(&regional[&oulu_tile]), vec![1]);
         assert_eq!(decoded_numbers(&regional[&helsinki_tile]), vec![2]);
-        assert_eq!(regional[&oulu_tile][0][0], OVERVIEW_KIND);
     }
 
     #[test]
@@ -1978,7 +1939,6 @@ mod tests {
         helsinki_numbers.sort_unstable();
         assert_eq!(helsinki_numbers, vec![5, 20]);
         assert_eq!(decoded_numbers(&wide[&oulu_tile]), vec![30]);
-        assert_eq!(wide[&helsinki_tile][0][0], WIDE_OVERVIEW_KIND);
     }
 
     #[test]
@@ -1993,21 +1953,20 @@ mod tests {
         );
         let mut record = vec![0u8; OVERVIEW_RECORD_BYTES];
         record[0..4].copy_from_slice(&7u32.to_le_bytes());
-        let datagrams = pack(OVERVIEW_KIND, std::iter::once(record));
 
         let mut known = HashMap::new();
         let mut out = Vec::new();
-        collect_infos_for_datagram(&datagrams[0], &metas, &mut known, &mut out);
+        collect_infos(&record, OVERVIEW_RECORD_BYTES, &metas, &mut known, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].as_ref(), "[7,\"v7\"]");
 
         out.clear();
-        collect_infos_for_datagram(&datagrams[0], &metas, &mut known, &mut out);
+        collect_infos(&record, OVERVIEW_RECORD_BYTES, &metas, &mut known, &mut out);
         assert!(out.is_empty());
 
         metas.get_mut(&7).unwrap().version = 2;
         metas.get_mut(&7).unwrap().json = Arc::from("[7,\"v7-v2\"]");
-        collect_infos_for_datagram(&datagrams[0], &metas, &mut known, &mut out);
+        collect_infos(&record, OVERVIEW_RECORD_BYTES, &metas, &mut known, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].as_ref(), "[7,\"v7-v2\"]");
     }

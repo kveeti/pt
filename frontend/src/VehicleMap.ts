@@ -194,8 +194,12 @@ type ServerPanel =
   | { readonly kind: "stop"; readonly key: string; readonly value: ServerStopPayload | null }
   | { readonly kind: "trip"; readonly key: string; readonly value: ServerTripPayload | null }
 
+interface VehicleInfoMessage {
+  readonly vehicles: ReadonlyArray<readonly [number, string, string, string, string | null, string | null, VehicleStatus]>
+}
+
 type LiveMessage =
-  | { readonly vehicles: ReadonlyArray<readonly [number, string, string, string, string | null, string | null, VehicleStatus]> }
+  | VehicleInfoMessage
   | { readonly panel: ServerPanel; readonly now: number }
 
 interface Circle {
@@ -2095,6 +2099,17 @@ export const ShowVehicles = Mount.makeStream(
           if (filters.tripRoute?.shape !== undefined) loadShapes([filters.tripRoute.shape])
           drainShapeQueue()
 
+          const learnVehicleInfos = (infos: VehicleInfoMessage["vehicles"]) => {
+            for (const [number, id, mode, route, shape, _trip, status] of infos) {
+              vehicleInfos.set(number, { id, mode, route, shape, status })
+              const existing = vehicles.get(id)
+              if (existing !== undefined) {
+                existing.vehicle = { ...existing.vehicle, mode, route, shape, status }
+                if (id === filters.selectedId) showSelected(existing.vehicle)
+              }
+            }
+          }
+
           const liveUpdates = Stream.fromReadableStream({
             evaluate: () => liveStream.readable as ReadableStream<Uint8Array>,
             onError: (error) => error
@@ -2113,14 +2128,7 @@ export const ShowVehicles = Mount.makeStream(
                 bucketAt(performance.now()).streamMessages++
                 const message = JSON.parse(line) as LiveMessage
                 if ("vehicles" in message) {
-                  for (const [number, id, mode, route, shape, _trip, status] of message.vehicles) {
-                    vehicleInfos.set(number, { id, mode, route, shape, status })
-                    const existing = vehicles.get(id)
-                    if (existing !== undefined) {
-                      existing.vehicle = { ...existing.vehicle, mode, route, shape, status }
-                      if (id === filters.selectedId) showSelected(existing.vehicle)
-                    }
-                  }
+                  learnVehicleInfos(message.vehicles)
                   return null
                 }
                 const panel = message.panel
@@ -2163,7 +2171,22 @@ export const ShowVehicles = Mount.makeStream(
             evaluate: () => transport.datagrams.readable as ReadableStream<Uint8Array>,
             onError: (error) => error
           })
-          return Stream.merge(datagrams, liveUpdates, { haltStrategy: "either" }).pipe(
+          const overviewRounds = Stream.fromReadableStream({
+            evaluate: () => transport.incomingUnidirectionalStreams,
+            onError: (error) => error
+          }).pipe(
+            Stream.mapEffect((stream) =>
+              Effect.tryPromise(async () => {
+                const bytes = new Uint8Array(await new Response(stream).arrayBuffer())
+                const lineEnd = bytes.indexOf(10)
+                const message = JSON.parse(textDecoder.decode(bytes.subarray(0, lineEnd))) as VehicleInfoMessage
+                learnVehicleInfos(message.vehicles)
+                return bytes.subarray(lineEnd + 1)
+              })
+            )
+          )
+          const binary = Stream.merge(datagrams, overviewRounds, { haltStrategy: "either" })
+          return Stream.merge(binary, liveUpdates, { haltStrategy: "either" }).pipe(
             Stream.filter((item): item is Uint8Array => item !== null),
             Stream.concat(Stream.fail(new Error("webtransport stream closed")))
           )
