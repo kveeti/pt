@@ -105,6 +105,7 @@ interface Stop {
   readonly place: string
   readonly platform?: string
   readonly mode?: Mode
+  readonly isDetached?: boolean
 }
 
 interface Place {
@@ -113,7 +114,9 @@ interface Place {
   readonly lon: number
   readonly lat: number
   readonly isHub: boolean
+  readonly expandZoom?: number
   readonly mode?: Mode
+  readonly modes?: ReadonlyArray<Mode>
 }
 
 interface StopTile {
@@ -136,6 +139,8 @@ interface ServerStopPayload {
   readonly platform: string | null
   readonly code: string
   readonly position: readonly [number, number]
+  readonly place: string | null
+  readonly stops: NonNullable<StopPanel["value"]>["stops"]
   readonly departures: NonNullable<StopPanel["value"]>["departures"]
 }
 
@@ -318,13 +323,14 @@ const STOP_RADIUS = 6.5
 const HUB_RADIUS = 7
 const HUB_CORNER_RADIUS = 3
 const HUB_BORDER_WIDTH = 2
+const MULTI_HUB_HALF_H = 9
+const MULTI_HUB_CORNER_RADIUS = 4
+const MULTI_HUB_BORDER_WIDTH = 1.5
 const FAINT_STOP_RADIUS = 2.5
 const FAINT_STOP_OPACITY = 0.6
 const STOP_FONT_SIZE = 12
 const STOP_PADDING_X = 6.5
 const STOP_PADDING_Y = 4
-const STOP_TEXT_NUDGE_X = 0.75
-const STOP_TEXT_NUDGE_Y = -0.4
 const STOP_NAME_SIZE = 14
 const STOP_NAME_GAP_PIXELS = 2
 const STOP_BORDER_WIDTH = 1.5
@@ -675,6 +681,8 @@ const groupOverlapping = <P extends Placement>(placements: ReadonlyArray<P>, was
   return { groups: [...groups.values()], linked }
 }
 
+const STOP_LABEL_PRIORITY: Record<string, number> = { train: 5, metro: 4, tram: 3, ferry: 2, bus: 1 }
+
 const arrangeStopBundles = (groups: ReadonlyArray<ReadonlyArray<StopPlacement>>, now: number, isResuming: boolean) => {
   const arranged: Array<ReadonlyArray<StopPlacement>> = []
   let hasActiveStopSlide = false
@@ -687,9 +695,48 @@ const arrangeStopBundles = (groups: ReadonlyArray<ReadonlyArray<StopPlacement>>,
     }
     const groupKey = group.map((placement) => placement.id).sort().join(",")
     const isSameBundle = group.every((placement) => placement.item.bundleKey === groupKey)
-    const sorted = isSameBundle
-      ? [...group].sort((a, b) => a.item.bundleIndex - b.item.bundleIndex)
-      : [...group].sort((a, b) => a.x + a.item.offset[0] - (b.x + b.item.offset[0]) || a.id.localeCompare(b.id))
+    const byPlace = new Map<string, Array<StopPlacement>>()
+    for (let i = 0; i < group.length; i++) {
+      const p = group[i]!
+      let list = byPlace.get(p.item.place)
+      if (list === undefined) {
+        list = []
+        byPlace.set(p.item.place, list)
+      }
+      list.push(p)
+    }
+    const placeGroups = [...byPlace.entries()].map(([place, members]) => {
+      const sortedMembers = isSameBundle
+        ? [...members].sort((a, b) => a.item.bundleIndex - b.item.bundleIndex)
+        : [...members].sort((a, b) => a.x + a.item.offset[0] - (b.x + b.item.offset[0]) || a.id.localeCompare(b.id))
+      let avgY = 0
+      let avgX = 0
+      let minIndex = Infinity
+      for (let i = 0; i < sortedMembers.length; i++) {
+        const m = sortedMembers[i]!
+        avgY += m.y
+        avgX += m.x
+        if (m.item.bundleIndex < minIndex) minIndex = m.item.bundleIndex
+      }
+      return { place, members: sortedMembers, avgY: avgY / sortedMembers.length, avgX: avgX / sortedMembers.length, minIndex }
+    })
+    if (isSameBundle) {
+      placeGroups.sort((a, b) => a.minIndex - b.minIndex)
+    } else {
+      placeGroups.sort((a, b) => a.avgY - b.avgY || a.avgX - b.avgX || a.place.localeCompare(b.place))
+    }
+
+    const rows: Array<Array<StopPlacement>> = []
+    const sorted: Array<StopPlacement> = []
+    for (let gIdx = 0; gIdx < placeGroups.length; gIdx++) {
+      const members = placeGroups[gIdx]!.members
+      for (let start = 0; start < members.length; start += BUNDLE_ROW_LENGTH) {
+        const row = members.slice(start, start + BUNDLE_ROW_LENGTH)
+        rows.push(row)
+        for (let i = 0; i < row.length; i++) sorted.push(row[i]!)
+      }
+    }
+
     let sumX = 0
     let sumY = 0
     let maxHalfHeight = 0
@@ -702,40 +749,39 @@ const arrangeStopBundles = (groups: ReadonlyArray<ReadonlyArray<StopPlacement>>,
     const centerX = sumX / sorted.length
     const centerY = sumY / sorted.length
     const rowHeight = maxHalfHeight * 2 + BUNDLE_GAP_PIXELS
-    const rowCount = Math.ceil(sorted.length / BUNDLE_ROW_LENGTH)
-    const rowLefts = new Array<number>(rowCount)
-    for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
-      const start = rowIndex * BUNDLE_ROW_LENGTH
-      const end = Math.min(sorted.length, start + BUNDLE_ROW_LENGTH)
-      let widthSum = 0
-      for (let i = start; i < end; i++) widthSum += sorted[i]!.halfWidth
-      rowLefts[rowIndex] = centerX - widthSum - (end - start - 1) * BUNDLE_GAP_PIXELS / 2
-    }
+    const rowCount = rows.length
 
-    for (let index = 0; index < sorted.length; index++) {
-      const placement = sorted[index]!
-      const { item, x, y, halfWidth } = placement
-      const rowIndex = Math.floor(index / BUNDLE_ROW_LENGTH)
-      const left = rowLefts[rowIndex]!
-      rowLefts[rowIndex] = left + halfWidth * 2 + BUNDLE_GAP_PIXELS
-      const targetX = left + halfWidth - x
-      const targetY = centerY + (rowIndex - (rowCount - 1) / 2) * rowHeight - y
-      if (groupKey !== item.bundleKey || index !== item.bundleIndex) {
-        item.bundleKey = groupKey
-        item.bundleIndex = index
-        item.slideFrom[0] = item.offset[0]
-        item.slideFrom[1] = item.offset[1]
-        item.slideStartedAt = now
-      }
-      const progress = Math.min(1, (now - item.slideStartedAt) / BUNDLE_SLIDE_MS)
-      const eased = isResuming || progress === 1 ? 1 : easeSlide(progress)
-      const nextX = item.slideFrom[0] + (targetX - item.slideFrom[0]) * eased
-      const nextY = item.slideFrom[1] + (targetY - item.slideFrom[1]) * eased
-      const moved = Math.abs(nextX - item.offset[0]) > 0.02 || Math.abs(nextY - item.offset[1]) > 0.02
-      if (moved || progress < 1) {
-        item.offset[0] = nextX
-        item.offset[1] = nextY
-        hasActiveStopSlide = true
+    let flatIndex = 0
+    for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+      const row = rows[rowIndex]!
+      let widthSum = 0
+      for (let i = 0; i < row.length; i++) widthSum += row[i]!.halfWidth
+      let left = centerX - widthSum - (row.length - 1) * BUNDLE_GAP_PIXELS / 2
+      const rowY = centerY + (rowIndex - (rowCount - 1) / 2) * rowHeight
+      for (let i = 0; i < row.length; i++) {
+        const placement = row[i]!
+        const { item, x, y, halfWidth } = placement
+        const index = flatIndex++
+        const targetX = left + halfWidth - x
+        const targetY = rowY - y
+        left += halfWidth * 2 + BUNDLE_GAP_PIXELS
+        if (groupKey !== item.bundleKey || index !== item.bundleIndex) {
+          item.bundleKey = groupKey
+          item.bundleIndex = index
+          item.slideFrom[0] = item.offset[0]
+          item.slideFrom[1] = item.offset[1]
+          item.slideStartedAt = now
+        }
+        const progress = Math.min(1, (now - item.slideStartedAt) / BUNDLE_SLIDE_MS)
+        const eased = isResuming || progress === 1 ? 1 : easeSlide(progress)
+        const nextX = item.slideFrom[0] + (targetX - item.slideFrom[0]) * eased
+        const nextY = item.slideFrom[1] + (targetY - item.slideFrom[1]) * eased
+        const moved = Math.abs(nextX - item.offset[0]) > 0.02 || Math.abs(nextY - item.offset[1]) > 0.02
+        if (moved || progress < 1) {
+          item.offset[0] = nextX
+          item.offset[1] = nextY
+          hasActiveStopSlide = true
+        }
       }
     }
     arranged.push(sorted)
@@ -1145,6 +1191,8 @@ export const ShowVehicles = Mount.makeStream(
       }
       const trackedStops = new Map<string, TrackedStop>()
       const hubStops = new Map<string, TrackedStop>()
+      const hubExpandZoom = new Map<string, number>()
+      const hubModes = new Map<string, ReadonlyArray<Mode>>()
       const stopTileEntries = new Map<string, { readonly stops: Array<TrackedStop>; readonly hubs: Array<TrackedStop> }>()
       let specialStops: Array<TrackedStop> = []
       const stopTiles = new Set<string>()
@@ -1159,7 +1207,11 @@ export const ShowVehicles = Mount.makeStream(
             stopTileEntries.delete(key)
             stopTiles.delete(`stops:${key}`)
             for (const stop of entry.stops) trackedStops.delete(stop.stop.id)
-            for (const hub of entry.hubs) hubStops.delete(hub.stop.id)
+            for (const hub of entry.hubs) {
+              hubStops.delete(hub.stop.id)
+              hubExpandZoom.delete(hub.stop.id)
+              hubModes.delete(hub.stop.id)
+            }
           }
         }
         if (dotTiles.size > MAX_CACHED_DOT_TILES) {
@@ -1426,7 +1478,7 @@ export const ShowVehicles = Mount.makeStream(
         const selectedId = filters.selectedId
         specialStops = [...knownStopPositions].flatMap(([id, { name, position }]) => {
           const isSpecial = routeStops.has(id) || passedStops.has(id) || id === selectedId
-          if (!isSpecial || trackedStops.has(id)) return []
+          if (!isSpecial || trackedStops.has(id) || hubStops.has(id) || id.startsWith("place:")) return []
           return [trackStop({ id, name, code: "", lon: position[0], lat: position[1], place: id }, name, "")]
         })
         stopsVersion++
@@ -1463,8 +1515,10 @@ export const ShowVehicles = Mount.makeStream(
                 const placeNames = new Map(places.map((place) => [place.id, place.name]))
                 const tileStops: Array<TrackedStop> = []
                 const tileHubs: Array<TrackedStop> = []
-                for (const { id, name, lon, lat, isHub, mode } of places) {
+                for (const { id, name, lon, lat, isHub, expandZoom, mode, modes } of places) {
                   if (!isHub) continue
+                  if (expandZoom !== undefined) hubExpandZoom.set(id, expandZoom)
+                  if (modes !== undefined && modes.length > 1) hubModes.set(id, modes)
                   let hub = hubStops.get(id)
                   if (hub === undefined) {
                     hub = trackStop({ id, name, code: "", lon, lat, place: id, ...(mode === undefined ? {} : { mode }) }, name, "")
@@ -1547,6 +1601,8 @@ export const ShowVehicles = Mount.makeStream(
               name: value.name,
               platform: value.platform,
               code: value.code,
+              place: value.place,
+              stops: value.stops,
               departures: value.departures
             },
             now: Date.now()
@@ -2178,7 +2234,8 @@ export const ShowVehicles = Mount.makeStream(
         readonly halfH: number
       }
       interface StopHit {
-        readonly stop: Stop
+        readonly id: string
+        readonly isLabel: boolean
         readonly wx: number
         readonly wy: number
         readonly ox: number
@@ -2242,32 +2299,66 @@ export const ShowVehicles = Mount.makeStream(
         const { x, y } = event.point
         const cam = getCameraView()
 
-        // 1. Vehicle pills (top-most first)
+        // 1. Exact hits: vehicle pills -> stop/hub markers -> stop/place labels
         let bestVehicleId: string | undefined
-        let bestDist = Infinity
+        let bestVehicleDist = Infinity
         for (let i = drawnPills.length - 1; i >= 0; i--) {
           const hit = drawnPills[i]!
           const [sx, sy] = projectDelta(hit.wx, hit.wy, cam)
           const dx = Math.max(0, Math.abs(x - (sx + hit.ox)) - hit.halfW)
           const dy = Math.max(0, Math.abs(y - (sy + hit.oy)) - hit.halfH)
           if (dx === 0 && dy === 0) {
-            bestVehicleId = hit.id
-            bestDist = 0
-            break
+            Queue.offerUnsafe(queue, { _tag: "TappedVehicle", id: hit.id })
+            return
           }
           const d = Math.hypot(dx, dy)
-          if (d <= TAP_RADIUS_PIXELS && d < bestDist) {
-            bestDist = d
+          if (d <= TAP_RADIUS_PIXELS && d < bestVehicleDist) {
+            bestVehicleDist = d
             bestVehicleId = hit.id
           }
         }
+        let exactLabelId: string | undefined
+        let bestStopId: string | undefined
+        let bestStopDist = Infinity
+        let bestLabelId: string | undefined
+        let bestLabelDist = Infinity
+        for (let i = drawnStopHits.length - 1; i >= 0; i--) {
+          const hit = drawnStopHits[i]!
+          const [sx, sy] = projectDelta(hit.wx, hit.wy, cam)
+          const dx = Math.max(0, Math.abs(x - (sx + hit.ox)) - hit.halfW)
+          const dy = Math.max(0, Math.abs(y - (sy + hit.oy)) - hit.halfH)
+          if (dx === 0 && dy === 0) {
+            if (!hit.isLabel) {
+              Queue.offerUnsafe(queue, { _tag: "TappedStop", id: hit.id })
+              return
+            }
+            if (exactLabelId === undefined) exactLabelId = hit.id
+            continue
+          }
+          const d = Math.hypot(dx, dy)
+          if (d <= TAP_RADIUS_PIXELS) {
+            if (!hit.isLabel && d < bestStopDist) {
+              bestStopDist = d
+              bestStopId = hit.id
+            } else if (hit.isLabel && d < bestLabelDist) {
+              bestLabelDist = d
+              bestLabelId = hit.id
+            }
+          }
+        }
+        if (exactLabelId !== undefined) {
+          Queue.offerUnsafe(queue, { _tag: "TappedStop", id: exactLabelId })
+          return
+        }
+
+        // 2. Proximity hits: vehicle pills/circles -> stop/hub markers -> stop/place labels
         if (bestVehicleId === undefined) {
           for (let i = drawnCircles.length - 1; i >= 0; i--) {
             const hit = drawnCircles[i]!
             const [sx, sy] = projectDelta(hit.wx, hit.wy, cam)
             const d = Math.hypot(x - (sx + hit.ox), y - (sy + hit.oy)) - MARKER_RADIUS
-            if (d <= TAP_RADIUS_PIXELS && d < bestDist) {
-              bestDist = d
+            if (d <= TAP_RADIUS_PIXELS && d < bestVehicleDist) {
+              bestVehicleDist = d
               bestVehicleId = hit.id
             }
           }
@@ -2276,33 +2367,15 @@ export const ShowVehicles = Mount.makeStream(
           Queue.offerUnsafe(queue, { _tag: "TappedVehicle", id: bestVehicleId })
           return
         }
-
-        // 2. Stops, hubs, stop labels
-        let bestStop: Stop | undefined
-        bestDist = Infinity
-        for (let i = drawnStopHits.length - 1; i >= 0; i--) {
-          const hit = drawnStopHits[i]!
-          const [sx, sy] = projectDelta(hit.wx, hit.wy, cam)
-          const dx = Math.max(0, Math.abs(x - (sx + hit.ox)) - hit.halfW)
-          const dy = Math.max(0, Math.abs(y - (sy + hit.oy)) - hit.halfH)
-          const d = Math.hypot(dx, dy)
-          if (d <= TAP_RADIUS_PIXELS && d < bestDist) {
-            bestDist = d
-            bestStop = hit.stop
-          }
-        }
-        if (bestStop !== undefined) {
-          if (hubStops.has(bestStop.id)) {
-            map.easeTo({ center: [bestStop.lon, bestStop.lat], zoom: HUB_MIN_ZOOM })
-            return
-          }
-          Queue.offerUnsafe(queue, { _tag: "TappedStop", id: bestStop.id })
+        const nearStopId = bestStopId ?? bestLabelId
+        if (nearStopId !== undefined) {
+          Queue.offerUnsafe(queue, { _tag: "TappedStop", id: nearStopId })
           return
         }
 
         // 3. Faint stops
         let bestFaint: readonly [number, number] | undefined
-        bestDist = Infinity
+        let bestDist = Infinity
         for (let i = 0; i < drawnFaintDots.length; i++) {
           const dot = drawnFaintDots[i]!
           const [sx, sy] = projectDelta(dot[2], dot[3], cam)
@@ -2359,7 +2432,7 @@ export const ShowVehicles = Mount.makeStream(
           } else if (filters.focusId !== focusedId) {
             const focusedVehicle = vehicles.get(filters.focusId)
             const knownStop = knownStopPositions.get(filters.focusId)?.position
-            const trackedStop = trackedStops.get(filters.focusId)?.stop
+            const trackedStop = trackedStops.get(filters.focusId)?.stop ?? hubStops.get(filters.focusId)?.stop
             const focusedStop = knownStop ?? (trackedStop === undefined ? undefined : [trackedStop.lon, trackedStop.lat] as const)
             const center: [number, number] | null = focusedVehicle !== undefined
               ? [focusedVehicle.report.lon, focusedVehicle.report.lat]
@@ -2587,8 +2660,9 @@ export const ShowVehicles = Mount.makeStream(
           const visibleStopTileKeys = isShowingAllStops
             ? tileKeys(west, south, east, north, STOP_TILE_ZOOM, 0)
             : []
-          const isShowingHubs = isShowingAllStops && zoom < HUB_MIN_ZOOM
-          const nextStopPlacementsKey = `${visibleStopTileKeys.join(",")}|${zoom}|${bearing}|${stopsVersion}|${isShowingAllStops}|${isShowingStopCodes}|${isShowingHubs}`
+          const isHubCollapsed = (placeId: string) =>
+            isShowingAllStops && hubStops.has(placeId) && zoom < (hubExpandZoom.get(placeId) ?? HUB_MIN_ZOOM)
+          const nextStopPlacementsKey = `${visibleStopTileKeys.join(",")}|${zoom}|${bearing}|${stopsVersion}|${isShowingAllStops}|${isShowingStopCodes}`
           const isPlacementsRebuilt = nextStopPlacementsKey !== staticStopPlacementsKey
           if (isPlacementsRebuilt) {
             staticStopPlacementsKey = nextStopPlacementsKey
@@ -2600,12 +2674,21 @@ export const ShowVehicles = Mount.makeStream(
               const { id } = tracked.stop
               if (seenStopIds.has(id)) return
               seenStopIds.add(id)
+              const isHub = hubStops.has(id)
               const isSpecial = routeStops.has(id) || passedStops.has(id) || id === filters.selectedId
-              const isShown = isSpecial || (isShowingAllStops && !(isShowingHubs && hubStops.has(tracked.place) && id !== tracked.place))
+              const isShown = isHub
+                ? isHubCollapsed(id)
+                : isSpecial || (isShowingAllStops && (tracked.stop.isDetached === true || !isHubCollapsed(tracked.place)))
               if (!isShown) return
               const text = isShowingStopCodes ? tracked.platform : ""
               const isDot = text === ""
-              const dotRadius = hubStops.has(id) ? HUB_RADIUS : STOP_RADIUS
+              const multiModes = isHub ? hubModes.get(id) : undefined
+              const dotHalfW = multiModes !== undefined
+                ? (multiModes.length === 3 ? 10 : MULTI_HUB_HALF_H)
+                : isHub
+                ? HUB_RADIUS
+                : STOP_RADIUS
+              const dotHalfH = multiModes !== undefined ? MULTI_HUB_HALF_H : isHub ? HUB_RADIUS : STOP_RADIUS
               let dwx = tracked.wx - stopAnchorWx
               if (dwx > 0.5) dwx -= 1
               else if (dwx < -0.5) dwx += 1
@@ -2622,8 +2705,8 @@ export const ShowVehicles = Mount.makeStream(
                 relY,
                 x: cam.centerScreenX + relX,
                 y: cam.centerScreenY + relY,
-                halfWidth: isDot ? dotRadius : Math.max(stopHalfHeight, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + stopPaddingX),
-                halfHeight: isDot ? dotRadius : stopHalfHeight
+                halfWidth: isDot ? dotHalfW : Math.max(stopHalfHeight, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + stopPaddingX),
+                halfHeight: isDot ? dotHalfH : stopHalfHeight
               })
             }
             if (isShowingAllStops) {
@@ -2631,9 +2714,7 @@ export const ShowVehicles = Mount.makeStream(
                 const entry = stopTileEntries.get(visibleStopTileKeys[t]!)
                 if (entry === undefined) continue
                 for (let i = 0; i < entry.stops.length; i++) considerStop(entry.stops[i]!)
-                if (isShowingHubs) {
-                  for (let i = 0; i < entry.hubs.length; i++) considerStop(entry.hubs[i]!)
-                }
+                for (let i = 0; i < entry.hubs.length; i++) considerStop(entry.hubs[i]!)
               }
             }
             for (let i = 0; i < specialStops.length; i++) considerStop(specialStops[i]!)
@@ -2682,8 +2763,9 @@ export const ShowVehicles = Mount.makeStream(
           wasActiveStopSlide = hasActiveStopSlide
 
           const placeBoxes = needsStopRebuild
-            ? new Map<string, Array<{ stop: Stop; wx: number; wy: number; name: string; x: number; y: number; left: number; right: number; top: number; bottom: number }>>()
+            ? new Map<string, Array<{ stopId: string; count: number; priority: number; wx: number; wy: number; name: string; x: number; y: number; left: number; right: number; top: number; bottom: number }>>()
             : null
+          const stopIconBoxes: Array<{ left: number; right: number; top: number; bottom: number }> | null = needsStopRebuild ? [] : null
           const nextStopHits: Array<StopHit> | null = needsStopRebuild ? [] : null
 
           if (needsStopRebuild) {
@@ -2695,7 +2777,7 @@ export const ShowVehicles = Mount.makeStream(
 
           const emitStopPlacement = (placement: StopPlacement) => {
             const { stop, wx, wy, offset } = placement.item
-            const isSelected = stop.id === filters.selectedId
+            const isSelected = stop.id === filters.selectedId || stop.place === filters.selectedId
             const isOnRoute = routeStops.has(stop.id)
             const isPassed = passedStops.has(stop.id)
             const isHub = hubStops.has(stop.id)
@@ -2719,9 +2801,109 @@ export const ShowVehicles = Mount.makeStream(
             let halfH: number
 
             if (isHub) {
-              halfW = HUB_RADIUS
-              halfH = HUB_RADIUS
-              pushRect(stopRectBatch, wx, wy, ox, oy, halfW, halfH, HUB_CORNER_RADIUS, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
+              const multiModes = hubModes.get(stop.id)
+              if (multiModes !== undefined && multiModes.length > 1) {
+                halfW = multiModes.length === 3 ? 10 : MULTI_HUB_HALF_H
+                halfH = MULTI_HUB_HALF_H
+                const frameBorder = isSelected ? stopColors.selectedBorder : stopColors.border
+                pushRect(
+                  stopRectBatch,
+                  wx,
+                  wy,
+                  ox,
+                  oy,
+                  halfW,
+                  halfH,
+                  MULTI_HUB_CORNER_RADIUS,
+                  MULTI_HUB_BORDER_WIDTH,
+                  fr,
+                  fg,
+                  fb,
+                  1,
+                  frameBorder[0] / 255,
+                  frameBorder[1] / 255,
+                  frameBorder[2] / 255,
+                  1
+                )
+                const patchColor = (m: Mode) => MODE_COLORS[m] ?? OTHER_COLOR
+                if (multiModes.length === 2) {
+                  for (let i = 0; i < 2; i++) {
+                    const pc = patchColor(multiModes[i]!)
+                    pushRect(
+                      stopRectBatch,
+                      wx,
+                      wy,
+                      ox + (i === 0 ? -2.9 : 2.9),
+                      oy,
+                      2.3,
+                      5.2,
+                      1.6,
+                      0,
+                      pc[0] / 255,
+                      pc[1] / 255,
+                      pc[2] / 255,
+                      1,
+                      0,
+                      0,
+                      0,
+                      0
+                    )
+                  }
+                } else if (multiModes.length === 3) {
+                  for (let i = 0; i < 3; i++) {
+                    const pc = patchColor(multiModes[i]!)
+                    pushRect(
+                      stopRectBatch,
+                      wx,
+                      wy,
+                      ox + (i - 1) * 4.2,
+                      oy,
+                      1.6,
+                      5.2,
+                      1.3,
+                      0,
+                      pc[0] / 255,
+                      pc[1] / 255,
+                      pc[2] / 255,
+                      1,
+                      0,
+                      0,
+                      0,
+                      0
+                    )
+                  }
+                } else {
+                  const shown = Math.min(4, multiModes.length)
+                  for (let i = 0; i < shown; i++) {
+                    const pc = patchColor(multiModes[i]!)
+                    const col = i % 2
+                    const row = Math.floor(i / 2)
+                    pushRect(
+                      stopRectBatch,
+                      wx,
+                      wy,
+                      ox + (col === 0 ? -2.8 : 2.8),
+                      oy + (row === 0 ? -2.8 : 2.8),
+                      2.2,
+                      2.2,
+                      1.2,
+                      0,
+                      pc[0] / 255,
+                      pc[1] / 255,
+                      pc[2] / 255,
+                      1,
+                      0,
+                      0,
+                      0,
+                      0
+                    )
+                  }
+                }
+              } else {
+                halfW = HUB_RADIUS
+                halfH = HUB_RADIUS
+                pushRect(stopRectBatch, wx, wy, ox, oy, halfW, halfH, HUB_CORNER_RADIUS, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
+              }
             } else if (placement.text === "") {
               halfW = STOP_RADIUS
               halfH = STOP_RADIUS
@@ -2735,8 +2917,8 @@ export const ShowVehicles = Mount.makeStream(
                 stopCodeBatch,
                 wx,
                 wy,
-                ox + STOP_TEXT_NUDGE_X,
-                oy + STOP_TEXT_NUDGE_Y,
+                ox,
+                oy,
                 glyph.halfW,
                 glyph.halfH,
                 glyph.u0,
@@ -2749,33 +2931,24 @@ export const ShowVehicles = Mount.makeStream(
                 1
               )
             }
-            nextStopHits!.push({ stop, wx, wy, ox, oy, halfW, halfH })
+            nextStopHits!.push({ id: stop.id, isLabel: false, wx, wy, ox, oy, halfW, halfH })
           }
 
           if (needsStopRebuild) {
             for (let i = 0; i < stopDots.length; i++) emitStopPlacement(stopDots[i]!)
             for (let g = 0; g < staticStopGroups.length; g++) {
               const group = staticStopGroups[g]!
-              let left = Infinity
-              let right = -Infinity
-              let top = Infinity
-              let bottom = -Infinity
               for (let pIdx = 0; pIdx < group.length; pIdx++) {
                 const p = group[pIdx]!
                 emitStopPlacement(p)
-                const l = p.relX + p.item.offset[0] - p.halfWidth
-                const r = p.relX + p.item.offset[0] + p.halfWidth
-                const t = p.relY + p.item.offset[1] - p.halfHeight
-                const b = p.relY + p.item.offset[1] + p.halfHeight
-                if (l < left) left = l
-                if (r > right) right = r
-                if (t < top) top = t
-                if (b > bottom) bottom = b
-              }
-              if (!isShowingStopCodes) continue
-              for (let pIdx = 0; pIdx < group.length; pIdx++) {
-                const p = group[pIdx]!
+                if (!isShowingStopCodes) continue
+                const left = p.relX + p.item.offset[0] - p.halfWidth
+                const right = p.relX + p.item.offset[0] + p.halfWidth
+                const top = p.relY + p.item.offset[1] - p.halfHeight
+                const bottom = p.relY + p.item.offset[1] + p.halfHeight
+                stopIconBoxes!.push({ left, right, top, bottom })
                 const { item, relX, relY } = p
+                const priority = STOP_LABEL_PRIORITY[item.stop.mode ?? "bus"] ?? 1
                 let boxes = placeBoxes!.get(item.place)
                 if (boxes === undefined) {
                   boxes = []
@@ -2793,9 +2966,11 @@ export const ShowVehicles = Mount.makeStream(
                   }
                 }
                 if (near === undefined) {
-                  boxes.push({ stop: item.stop, wx: item.wx, wy: item.wy, name: item.placeName, x: relX, y: relY, left, right, top, bottom })
+                  boxes.push({ stopId: item.stop.id, count: 1, priority, wx: item.wx, wy: item.wy, name: item.placeName, x: relX, y: relY, left, right, top, bottom })
                   continue
                 }
+                near.count++
+                if (priority > near.priority) near.priority = priority
                 near.left = Math.min(near.left, left)
                 near.right = Math.max(near.right, right)
                 near.top = Math.min(near.top, top)
@@ -2919,36 +3094,68 @@ export const ShowVehicles = Mount.makeStream(
             const nameStyle = isDark ? "stopNameDark" : "stopNameLight"
             let newStopLabels = 0
             let hasPendingStopLabels = false
-            for (const boxes of placeBoxes!.values()) {
-              for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
-                const { stop, wx, wy, name, x, y, left, right, bottom } = boxes[bIdx]!
-                const labelTop = bottom + STOP_NAME_GAP_PIXELS
-                const halfWidth = textWidth(name) * STOP_NAME_SIZE / PILL_FONT_SIZE / 2
-                const midX = (left + right) / 2
-                const box = { left: midX - halfWidth, right: midX + halfWidth, top: labelTop, bottom: labelTop + STOP_NAME_SIZE }
-                let isColliding = false
-                for (let lIdx = 0; lIdx < labelBoxes.length; lIdx++) {
-                  const other = labelBoxes[lIdx]!
-                  if (box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom) {
-                    isColliding = true
-                    break
-                  }
+            const overlapsAny = (
+              box: { left: number; right: number; top: number; bottom: number },
+              others: ReadonlyArray<{ left: number; right: number; top: number; bottom: number }>
+            ) => {
+              for (let i = 0; i < others.length; i++) {
+                const other = others[i]!
+                if (box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom) {
+                  return true
                 }
-                if (isColliding) continue
-                labelBoxes.push(box)
-                if (!renderer.hasLabel(name, nameStyle)) {
-                  if (newStopLabels >= MAX_NEW_LABELS_PER_FRAME) {
-                    hasPendingStopLabels = true
-                    continue
-                  }
-                  newStopLabels++
-                }
-                const glyph = renderer.getLabel(name, nameStyle)
-                const ox = midX - x
-                const oy = labelTop + STOP_NAME_SIZE / 2 - y
-                pushText(stopNameBatch, wx, wy, ox, oy, glyph.halfW, glyph.halfH, glyph.u0, glyph.v0, glyph.u1, glyph.v1, 1, 1, 1, 1)
-                nextStopHits!.push({ stop, wx, wy, ox, oy, halfW: halfWidth, halfH: STOP_NAME_SIZE / 2 })
               }
+              return false
+            }
+            const labelCandidates: Array<{ placeId: string; box: { stopId: string; count: number; priority: number; wx: number; wy: number; name: string; x: number; y: number; left: number; right: number; top: number; bottom: number } }> = []
+            for (const [placeId, boxes] of placeBoxes!.entries()) {
+              for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
+                labelCandidates.push({ placeId, box: boxes[bIdx]! })
+              }
+            }
+            labelCandidates.sort((a, b) => b.box.priority - a.box.priority)
+            for (let cIdx = 0; cIdx < labelCandidates.length; cIdx++) {
+              const { placeId, box: placeBox } = labelCandidates[cIdx]!
+              const { stopId, count, wx, wy, name, x, y, left, right, top, bottom } = placeBox
+              const halfWidth = textWidth(name) * STOP_NAME_SIZE / PILL_FONT_SIZE / 2
+              const midX = (left + right) / 2
+              const below = {
+                left: midX - halfWidth,
+                right: midX + halfWidth,
+                top: bottom + STOP_NAME_GAP_PIXELS,
+                bottom: bottom + STOP_NAME_GAP_PIXELS + STOP_NAME_SIZE
+              }
+              const above = {
+                left: midX - halfWidth,
+                right: midX + halfWidth,
+                top: top - STOP_NAME_GAP_PIXELS - STOP_NAME_SIZE,
+                bottom: top - STOP_NAME_GAP_PIXELS
+              }
+              const belowLabelClear = !overlapsAny(below, labelBoxes)
+              const aboveLabelClear = !overlapsAny(above, labelBoxes)
+              let chosen: typeof below | null = null
+              if (belowLabelClear && !overlapsAny(below, stopIconBoxes!)) {
+                chosen = below
+              } else if (aboveLabelClear && !overlapsAny(above, stopIconBoxes!)) {
+                chosen = above
+              } else if (belowLabelClear) {
+                chosen = below
+              } else if (aboveLabelClear) {
+                chosen = above
+              }
+              if (chosen === null) continue
+              labelBoxes.push(chosen)
+              if (!renderer.hasLabel(name, nameStyle)) {
+                if (newStopLabels >= MAX_NEW_LABELS_PER_FRAME) {
+                  hasPendingStopLabels = true
+                  continue
+                }
+                newStopLabels++
+              }
+              const glyph = renderer.getLabel(name, nameStyle)
+              const ox = midX - x
+              const oy = chosen.top + STOP_NAME_SIZE / 2 - y
+              pushText(stopNameBatch, wx, wy, ox, oy, glyph.halfW, glyph.halfH, glyph.u0, glyph.v0, glyph.u1, glyph.v1, 1, 1, 1, 1)
+              nextStopHits!.push({ id: count > 1 ? placeId : stopId, isLabel: true, wx, wy, ox, oy, halfW: halfWidth, halfH: STOP_NAME_SIZE / 2 })
             }
             if (!hasPendingStopLabels) staticStopRenderKey = nextStopRenderKey
             stopDotBatch.version++

@@ -13,9 +13,11 @@ const SHOWN_PASSED_STOPS = 2
 
 export const Departure = Schema.Struct({
   trip: Schema.String,
+  stop: Schema.String,
   route: Schema.String,
   mode: Schema.String,
   headsign: Schema.String,
+  platform: Schema.NullOr(Schema.String),
   time: Schema.Number,
   liveTime: Schema.NullOr(Schema.Number),
   vehicle: Schema.NullOr(Schema.String),
@@ -23,10 +25,19 @@ export const Departure = Schema.Struct({
   isCanceled: Schema.Boolean
 })
 
+const PlaceStop = Schema.Struct({
+  id: Schema.String,
+  platform: Schema.NullOr(Schema.String),
+  code: Schema.String,
+  mode: Schema.String
+})
+
 const StopView = Schema.Struct({
   name: Schema.String,
   platform: Schema.NullOr(Schema.String),
   code: Schema.String,
+  place: Schema.NullOr(Schema.String),
+  stops: Schema.Array(PlaceStop),
   departures: Schema.Array(Departure)
 })
 
@@ -347,6 +358,12 @@ export const SelectionPanel = <M>(
     const stop = departures?.value ?? null
     const rows = stop?.departures ?? []
     const nextIndex = rows.findIndex((departure) => !departure.isPassed)
+    const isPlaceView = stop !== null && stop.place === route.params.id
+    const siblingStops = stop?.stops ?? []
+    const siblingById = new Map(siblingStops.map((sibling) => [sibling.id, sibling]))
+    const modeLabel = (mode: string) => mode.length === 0 ? "" : mode[0]!.toUpperCase() + mode.slice(1)
+    const fallbackStopLabel = (sibling: typeof PlaceStop.Type) =>
+      sibling.code !== "" ? sibling.code : sibling.mode === "train" ? "No track" : modeLabel(sibling.mode)
     return h.section.class(isStale ? "panel is-stale" : "panel").children(
       h.header.class("panel-header").children(
         h.h2.class("panel-stop-title panel-trip-title").children(
@@ -356,18 +373,44 @@ export const SelectionPanel = <M>(
         ),
         close
       ),
+      stop !== null && stop.place !== null && siblingStops.length > 1 && h.nav.class("panel-platforms").children(
+        h.a
+          .class(isPlaceView ? "platform-chip is-active" : "platform-chip")
+          .attrs({ href: AppRoute.Stop.href({ params: { id: stop.place } }) })
+          .children("All"),
+        ...siblingStops.map((sibling) => {
+          const label = sibling.platform ?? fallbackStopLabel(sibling)
+          return h.a
+            .class(sibling.id === route.params.id ? "platform-chip is-active" : "platform-chip")
+            .attrs({ href: AppRoute.Stop.href({ params: { id: sibling.id } }) })
+            .children(
+              h.span.class(`platform-chip-dot mode-${sibling.mode}`),
+              label
+            )
+        })
+      ),
+      !isStale && stop !== null && rows.length === 0 && h.p.class("panel-empty").children("No departures"),
       h.ol.class("panel-list").onMount(ScrollToNow({ key: route.params.id, isLoaded: departures !== null && !isStale })).children(
-        ...rows.map((departure, index) =>
-          h.li.class(rowClass(departure.isCanceled, departure.isPassed, index === nextIndex)).children(
+        ...rows.map((departure, index) => {
+          const sibling = isPlaceView ? siblingById.get(departure.stop) : undefined
+          const fallbackLabel = isPlaceView && departure.platform === null && sibling !== undefined
+            ? fallbackStopLabel(sibling)
+            : null
+          const hasStopTag = isPlaceView && (departure.platform !== null || fallbackLabel !== null)
+          return h.li.class(rowClass(departure.isCanceled, departure.isPassed, index === nextIndex)).children(
             h.span.class(`route-badge mode-${departure.mode}`).children(departure.route),
             h.a
-              .class("panel-row-name")
+              .class(hasStopTag ? "panel-row-name panel-stop-row" : "panel-row-name")
               .attrs({ href: AppRoute.Trip.href({ params: { id: departure.trip } }) })
-              .children(departure.headsign),
+              .children(
+                h.span.class("panel-stop-name").children(departure.headsign),
+                isPlaceView && platformBadge(h, departure.platform),
+                fallbackLabel !== null && h.span.class("panel-stop-code").children(fallbackLabel)
+              ),
             ...rowTimes(h, departure, departure.isCanceled, (time) =>
               departure.isPassed ? clock.format(time * 1000) : departureTime(time, departures?.now ?? 0))
           )
-        )
+        })
       )
     )
   }

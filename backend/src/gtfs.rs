@@ -173,6 +173,8 @@ pub struct Stop {
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Mode::is_bus")]
     pub mode: Mode,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_detached: bool,
     #[serde(skip)]
     pub parent: Option<String>,
 }
@@ -185,8 +187,12 @@ pub struct Place {
     lon: f64,
     lat: f64,
     is_hub: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expand_zoom: Option<f32>,
     #[serde(skip_serializing_if = "Mode::is_bus")]
     mode: Mode,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    modes: Vec<Mode>,
 }
 
 #[derive(Clone)]
@@ -390,7 +396,31 @@ impl Network {
             }
         }
         let places = network.group_places();
-        network.tiles = tiles::build(&network.timetable.stops, &places);
+        let mut places_with_numbered_track: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for (i, stop) in network.timetable.stops.iter().enumerate() {
+            if network.timetable.stop_has_departures(i)
+                && stop.mode == Mode::Train
+                && stop.platform.is_some()
+            {
+                places_with_numbered_track.insert(stop.place.as_str());
+            }
+        }
+        let visible_on_map: Vec<bool> = network
+            .timetable
+            .stops
+            .iter()
+            .enumerate()
+            .map(|(i, stop)| {
+                if !network.timetable.stop_has_departures(i) {
+                    return false;
+                }
+                let is_unassigned_train_track = is_unassigned_digitraffic_track(stop)
+                    && places_with_numbered_track.contains(stop.place.as_str());
+                !is_unassigned_train_track
+            })
+            .collect();
+        network.tiles = tiles::build(&network.timetable.stops, &visible_on_map, &places);
         network.delta_shapes = network
             .shapes
             .iter()
@@ -447,18 +477,25 @@ impl Network {
 
     fn group_places(&mut self) -> Vec<Place> {
         let consecutive = self.timetable.consecutive_stop_pairs();
+        let has_departures: Vec<bool> = (0..self.timetable.stops.len())
+            .map(|i| self.timetable.stop_has_departures(i))
+            .collect();
         let stops = &mut self.timetable.stops;
         let mut hubs: HashMap<String, Vec<usize>> = HashMap::new();
         let mut clusters: HashMap<String, Vec<Vec<usize>>> = HashMap::new();
         let mut is_numbered = vec![false; stops.len()];
 
         for (index, stop) in stops.iter().enumerate() {
+            if !has_departures[index] {
+                continue;
+            }
             if let Some(parent) = &stop.parent {
                 hubs.entry(parent.clone()).or_default().push(index);
                 continue;
             }
             let city = stop.id.split(':').next().unwrap_or_default();
-            let (side_base, side) = split_side(&stop.name);
+            let (side_base, side) = split_side(city, &stop.name);
+            let side_base = strip_place_suffix(city, side_base);
             let base = if side.is_some() {
                 side_base
             } else if let Some((num_base, _)) = split_number(side_base) {
@@ -467,8 +504,7 @@ impl Network {
             } else {
                 side_base
             };
-            let name_key = format!("{city} {base}");
-            let name_clusters = clusters.entry(name_key).or_default();
+            let name_clusters = clusters.entry(base.to_string()).or_default();
             let cluster = name_clusters.iter_mut().find(|members| {
                 let is_near = members
                     .iter()
@@ -493,17 +529,56 @@ impl Network {
             }
         }
 
-        let groups = hubs
-            .into_iter()
-            .map(|(parent, members)| (Some(parent), members))
-            .chain(
-                clusters
-                    .into_values()
-                    .flatten()
-                    .map(|members| (None, members)),
-            );
+        let mut groups: Vec<(Option<String>, String, Vec<usize>)> = Vec::new();
+        for (parent, members) in hubs {
+            let city = stops[members[0]]
+                .id
+                .split(':')
+                .next()
+                .unwrap_or_default();
+            let base = place_base_name(city, &stops[members[0]].name).to_string();
+            groups.push((Some(parent), base, members));
+        }
+        for (base, name_clusters) in clusters {
+            for members in name_clusters {
+                groups.push((None, base.clone(), members));
+            }
+        }
+        groups.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.0.is_none().cmp(&b.0.is_none()))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| stops[a.2[0]].id.cmp(&stops[b.2[0]].id))
+        });
+
+        // Merge nearby groups with the same normalized name (within and across feeds,
+        // e.g. Kamppi metro + bus + street stops, or HSL + Korsisaari stops at Ooppera).
+        let mut merged_groups: Vec<(Option<String>, String, Vec<usize>)> = Vec::new();
+        for (parent, base, members) in groups {
+            let target = merged_groups
+                .iter_mut()
+                .find(|(_, existing_base, existing_members)| {
+                    *existing_base == base
+                        && members.iter().any(|&a| {
+                            existing_members
+                                .iter()
+                                .any(|&b| meters_between(&stops[a], &stops[b]) < PLACE_RADIUS_METERS)
+                        })
+                });
+            match target {
+                Some((existing_parent, _, existing_members)) => {
+                    if existing_parent.is_none() {
+                        *existing_parent = parent;
+                    }
+                    existing_members.extend(members);
+                }
+                None => merged_groups.push((parent, base, members)),
+            }
+        }
+
         let mut places = Vec::new();
-        for (parent, members) in groups {
+        let mut registered_places: Vec<(String, String, f64, f64, Vec<usize>)> = Vec::new();
+        for (parent, _, members) in merged_groups {
             let strip_numbers = parent.is_none()
                 && members.len() > 1
                 && members.iter().any(|&member| is_numbered[member])
@@ -513,7 +588,9 @@ impl Network {
 
             let mut name_counts: Vec<(&str, usize)> = Vec::new();
             for &member in &members {
-                let (side_base, _) = split_side(&stops[member].name);
+                let member_city = stops[member].id.split(':').next().unwrap_or_default();
+                let side_base =
+                    strip_place_suffix(member_city, split_side(member_city, &stops[member].name).0);
                 let name = if strip_numbers {
                     split_number(side_base).map_or(side_base, |(base, _)| base)
                 } else {
@@ -530,31 +607,123 @@ impl Network {
                     most_common = counted;
                 }
             }
-            let count = members.len() as f64;
-            let mode = members
+            let mut nn_distances: Vec<f64> = Vec::with_capacity(members.len());
+            for (i, &a) in members.iter().enumerate() {
+                let mut best = f64::INFINITY;
+                for (j, &b) in members.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let d = meters_between(&stops[a], &stops[b]);
+                    if d < best {
+                        best = d;
+                    }
+                }
+                nn_distances.push(best);
+            }
+            let raw_mode = members
                 .iter()
                 .map(|&member| stops[member].mode)
                 .max_by_key(|mode| mode.priority())
                 .unwrap_or(Mode::Bus);
-            let is_hub = parent.is_some() || members.len() >= 5;
-            let place_id = parent.clone().unwrap_or_else(|| {
-                if is_hub {
-                    format!("hub:{}", stops[members[0]].id)
+            let hub_threshold = if parent.is_some() { 6 } else { 8 };
+            let is_hub_candidate =
+                members.len() >= hub_threshold || (raw_mode == Mode::Train && members.len() >= 4);
+            let core_members: Vec<usize> = if is_hub_candidate {
+                let has_real_track = members
+                    .iter()
+                    .any(|&m| stops[m].mode == Mode::Train && stops[m].platform.is_some());
+                let core: Vec<usize> = members
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &m)| {
+                        nn_distances[i] <= 50.0
+                            && !(has_real_track && is_unassigned_digitraffic_track(&stops[m]))
+                    })
+                    .map(|(_, &m)| m)
+                    .collect();
+                if core.is_empty() {
+                    members.clone()
                 } else {
-                    stops[members[0]].id.clone()
+                    core
                 }
+            } else {
+                members.clone()
+            };
+            let core_mode = core_members
+                .iter()
+                .map(|&member| stops[member].mode)
+                .max_by_key(|mode| mode.priority())
+                .unwrap_or(Mode::Bus);
+            let is_hub = core_members.len() >= hub_threshold
+                || (core_mode == Mode::Train && core_members.len() >= 4);
+            let count = core_members.len() as f64;
+            let lon = core_members.iter().map(|&member| stops[member].lon).sum::<f64>() / count;
+            let lat = core_members.iter().map(|&member| stops[member].lat).sum::<f64>() / count;
+            let mut hub_modes: Vec<Mode> = Vec::new();
+            if is_hub {
+                for &member in &core_members {
+                    let m = stops[member].mode;
+                    if !hub_modes.contains(&m) {
+                        hub_modes.push(m);
+                    }
+                }
+                hub_modes.sort_by_key(|m| std::cmp::Reverse(m.priority()));
+                if hub_modes.len() <= 1 {
+                    hub_modes.clear();
+                }
+            }
+            let is_place = parent.is_some() || members.len() > 1;
+            let place_id = match &parent {
+                Some(parent) => format!("place:{parent}"),
+                None if is_place => format!("place:{}", stops[members[0]].id),
+                None => stops[members[0]].id.clone(),
+            };
+            let expand_zoom = is_hub.then(|| {
+                let mut nearest: Vec<f64> = Vec::with_capacity(core_members.len());
+                for (i, &a) in core_members.iter().enumerate() {
+                    let mut best = f64::INFINITY;
+                    for (j, &b) in core_members.iter().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        let d = meters_between(&stops[a], &stops[b]);
+                        if d >= 2.0 && d < best {
+                            best = d;
+                        }
+                    }
+                    if best.is_finite() {
+                        nearest.push(best);
+                    }
+                }
+                if nearest.is_empty() {
+                    return 18.0;
+                }
+                nearest.sort_by(|a, b| a.total_cmp(b));
+                let spacing = nearest[nearest.len() / 4];
+                let mpp_z0 = 40_075_016.686 * lat.to_radians().cos().max(0.1) / 512.0;
+                let zoom = (36.0 * mpp_z0 / spacing).log2().clamp(15.5, 18.0);
+                (zoom * 10.0).round() as f32 / 10.0
             });
+            let name = most_common.0.to_string();
             places.push(Place {
-                id: place_id,
-                name: most_common.0.to_string(),
-                lon: members.iter().map(|&member| stops[member].lon).sum::<f64>() / count,
-                lat: members.iter().map(|&member| stops[member].lat).sum::<f64>() / count,
+                id: place_id.clone(),
+                name: name.clone(),
+                lon,
+                lat,
                 is_hub,
-                mode,
+                expand_zoom,
+                mode: core_mode,
+                modes: hub_modes,
             });
-            let id = &places.last().unwrap().id;
-            for &member in &members {
-                stops[member].place = id.clone();
+            for (i, &member) in members.iter().enumerate() {
+                stops[member].place = place_id.clone();
+                if is_hub
+                    && nn_distances[i] > 50.0
+                    && !(stops[member].mode == Mode::Train && stops[member].platform.is_none())
+                {
+                    stops[member].is_detached = true;
+                }
                 if strip_numbers
                     && stops[member].platform.is_none()
                     && let Some((base, number)) = split_number(&stops[member].name)
@@ -565,6 +734,13 @@ impl Network {
                     stops[member].platform = Some(number);
                 }
             }
+            if is_place {
+                registered_places.push((place_id, name, lon, lat, members));
+            }
+        }
+        for (place_id, name, lon, lat, members) in registered_places {
+            self.timetable
+                .register_place(place_id, name, lon, lat, members);
         }
         places.sort_by(|a, b| a.id.cmp(&b.id));
         places
@@ -647,17 +823,93 @@ impl Network {
     }
 }
 
-pub fn split_side(name: &str) -> (&str, Option<&str>) {
-    let trimmed = name.trim_end();
-    if let Some(inside) = trimmed.strip_suffix(')')
-        && let Some((base, paren)) = inside.rsplit_once('(')
+fn is_unassigned_digitraffic_track(stop: &Stop) -> bool {
+    stop.id.starts_with("digitraffic:")
+        && stop.mode == Mode::Train
+        && stop.platform.is_none()
+        && stop.id.ends_with("_0")
+}
+
+pub fn split_side<'a>(city: &str, name: &'a str) -> (&'a str, Option<&'a str>) {
+    let trimmed = name.trim();
+    match city {
+        "harma" => {
+            if let Some(parsed) = split_leading_lahtoalue(trimmed) {
+                return parsed;
+            }
+            if let Some(parsed) = split_trailing_laituri(trimmed) {
+                return parsed;
+            }
+        }
+        "foli" | "hameenlinna" | "korsisaari" | "mikkeli" | "pori" => {
+            if let Some(parsed) = split_trailing_laituri(trimmed) {
+                return parsed;
+            }
+        }
+        "kotka" => {
+            if let Some(parsed) = split_paren_direction(trimmed) {
+                return parsed;
+            }
+        }
+        _ => {}
+    }
+    split_trailing_side(trimmed)
+}
+
+fn split_leading_lahtoalue(trimmed: &str) -> Option<(&str, Option<&str>)> {
+    // e.g. "Lähtöalue A Koulukatu, Mannerheiminpuisto" -> ("Koulukatu", Some("A"))
+    let rest = strip_prefix_case_insensitive(trimmed, "lähtöalue ")?;
+    let (area, after) = rest.trim_start().split_once(' ')?;
+    if area.is_empty() || area.len() > 2 || !area.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let after = after.trim();
+    if after.is_empty() {
+        return None;
+    }
+    let base = after
+        .split_once(',')
+        .map_or(after, |(before, _)| before.trim_end());
+    (!base.is_empty()).then_some((base, Some(area)))
+}
+
+fn split_trailing_laituri(trimmed: &str) -> Option<(&str, Option<&str>)> {
+    // e.g. "Seinäjoen matkakeskus, laituri 1" / "Leppävaaran asema, lait. 42"
+    let (before_word, platform) = trimmed.rsplit_once(' ')?;
+    if platform.is_empty()
+        || platform.len() > 4
+        || !platform
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
-        let side = paren.trim();
-        let base = base.trim_end();
-        if !base.is_empty() && matches!(side, "E" | "P" | "L" | "I") {
-            return (base, Some(side));
+        return None;
+    }
+    let before_word = before_word.trim_end();
+    for keyword in ["laituri", "lait."] {
+        if let Some(before_kw) = strip_suffix_case_insensitive(before_word, keyword) {
+            let base = before_kw.trim_end().trim_end_matches(',').trim_end();
+            if !base.is_empty() && (before_kw.is_empty() || before_kw.ends_with([' ', ','])) {
+                return Some((base, Some(platform)));
+            }
         }
     }
+    None
+}
+
+fn split_paren_direction(trimmed: &str) -> Option<(&str, Option<&str>)> {
+    // e.g. "Muurahaistie ( L)" -> ("Muurahaistie", Some("L"))
+    let inside = trimmed.strip_suffix(')')?;
+    let (base, paren) = inside.rsplit_once('(')?;
+    let side = paren.trim();
+    let base = base.trim_end();
+    if !base.is_empty() && matches!(side, "E" | "P" | "L" | "I") {
+        Some((base, Some(side)))
+    } else {
+        None
+    }
+}
+
+fn split_trailing_side(trimmed: &str) -> (&str, Option<&str>) {
     match trimmed.rsplit_once(' ') {
         Some((base, side))
             if !base.trim_end().is_empty()
@@ -667,6 +919,80 @@ pub fn split_side(name: &str) -> (&str, Option<&str>) {
             (base.trim_end(), Some(side))
         }
         _ => (trimmed, None),
+    }
+}
+
+fn strip_prefix_case_insensitive<'a>(text: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    let mut text_chars = text.char_indices();
+    for expected in prefix_lower.chars() {
+        let (_, ch) = text_chars.next()?;
+        let mut lowered = ch.to_lowercase();
+        if lowered.next() != Some(expected) || lowered.next().is_some() {
+            return None;
+        }
+    }
+    let next_byte = text_chars.next().map_or(text.len(), |(idx, _)| idx);
+    Some(&text[next_byte..])
+}
+
+fn strip_suffix_case_insensitive<'a>(text: &'a str, suffix_lower: &str) -> Option<&'a str> {
+    let mut text_chars = text.char_indices().rev();
+    let mut start_byte = text.len();
+    for expected in suffix_lower.chars().rev() {
+        let (idx, ch) = text_chars.next()?;
+        let mut lowered = ch.to_lowercase();
+        if lowered.next() != Some(expected) || lowered.next().is_some() {
+            return None;
+        }
+        start_byte = idx;
+    }
+    Some(&text[..start_byte])
+}
+
+fn strip_word_suffix<'a>(trimmed: &'a str, suffixes: &[&str]) -> &'a str {
+    for suffix in suffixes {
+        if let Some(before) = strip_suffix_case_insensitive(trimmed, suffix)
+            && before.ends_with([' ', ','])
+        {
+            let base = before.trim_end().trim_end_matches(',').trim_end();
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    trimmed
+}
+
+fn strip_place_suffix<'a>(city: &str, name: &'a str) -> &'a str {
+    let trimmed = name.trim_end();
+    match city {
+        "hsl" => {
+            let trimmed = strip_word_suffix(trimmed, &["tulo"]);
+            if let Some(base) = trimmed
+                .strip_suffix("(M)")
+                .or_else(|| trimmed.strip_suffix("(m)"))
+                .map(str::trim_end)
+                .filter(|base| !base.is_empty())
+            {
+                return base;
+            }
+            trimmed
+        }
+        "harma" => strip_word_suffix(trimmed, &["päätepysäkki", "lähtöalueet"]),
+        "kotka" | "linkki" => strip_word_suffix(trimmed, &["päätepysäkki"]),
+        _ => trimmed,
+    }
+}
+
+fn place_base_name<'a>(city: &str, name: &'a str) -> &'a str {
+    let (side_base, side) = split_side(city, name);
+    let side_base = strip_place_suffix(city, side_base);
+    if side.is_some() {
+        side_base
+    } else if let Some((num_base, _)) = split_number(side_base) {
+        num_base
+    } else {
+        side_base
     }
 }
 
@@ -753,27 +1079,101 @@ mod tests {
     }
 
     #[test]
-    fn splits_explicit_sides_and_parens() {
-        assert_eq!(split_side("Kaartintie E"), ("Kaartintie", Some("E")));
-        assert_eq!(split_side("Ainola L"), ("Ainola", Some("L")));
-        assert_eq!(split_side("Ainola I"), ("Ainola", Some("I")));
-        assert_eq!(split_side("Hakametsä B"), ("Hakametsä", Some("B")));
-        assert_eq!(split_side("Sorin aukio G"), ("Sorin aukio", Some("G")));
-        assert_eq!(split_side("Keskustori K"), ("Keskustori", Some("K")));
+    fn splits_explicit_sides_and_feed_rules() {
+        // Universal trailing side letters
+        assert_eq!(split_side("oulu", "Kaartintie E"), ("Kaartintie", Some("E")));
+        assert_eq!(split_side("oulu", "Ainola L"), ("Ainola", Some("L")));
+        assert_eq!(split_side("oulu", "Ainola I"), ("Ainola", Some("I")));
+        assert_eq!(split_side("tampere", "Hakametsä B"), ("Hakametsä", Some("B")));
         assert_eq!(
-            split_side("Kaakkurin ramppi P2"),
+            split_side("tampere", "Sorin aukio G"),
+            ("Sorin aukio", Some("G"))
+        );
+        assert_eq!(
+            split_side("tampere", "Keskustori K"),
+            ("Keskustori", Some("K"))
+        );
+        assert_eq!(
+            split_side("oulu", "Kaakkurin ramppi P2"),
             ("Kaakkurin ramppi", Some("P2"))
         );
-        assert_eq!(split_side("Muurahaistie ( L)"), ("Muurahaistie", Some("L")));
         assert_eq!(
-            split_side("Mullinkoskentie (Hevoshaka) ( P)"),
+            split_side("foli", "Turun satama (Viking)"),
+            ("Turun satama (Viking)", None)
+        );
+        assert_eq!(split_side("oulu", "Kaakkurin th"), ("Kaakkurin th", None));
+
+        // Kotka parenthesized directions (scoped to kotka)
+        assert_eq!(
+            split_side("kotka", "Muurahaistie ( L)"),
+            ("Muurahaistie", Some("L"))
+        );
+        assert_eq!(
+            split_side("kotka", "Mullinkoskentie (Hevoshaka) ( P)"),
             ("Mullinkoskentie (Hevoshaka)", Some("P"))
         );
         assert_eq!(
-            split_side("Turun satama (Viking)"),
-            ("Turun satama (Viking)", None)
+            split_side("hsl", "Muurahaistie ( L)"),
+            ("Muurahaistie ( L)", None)
         );
-        assert_eq!(split_side("Kaakkurin th"), ("Kaakkurin th", None));
+
+        // Harma Lähtöalue & laituri (scoped per feed)
+        assert_eq!(
+            split_side("harma", "Seinäjoen matkakeskus, laituri 1"),
+            ("Seinäjoen matkakeskus", Some("1"))
+        );
+        assert_eq!(
+            split_side("harma", "Seinäjoen matkakeskus laituri 2"),
+            ("Seinäjoen matkakeskus", Some("2"))
+        );
+        assert_eq!(
+            split_side("korsisaari", "Leppävaaran asema, lait. 42"),
+            ("Leppävaaran asema", Some("42"))
+        );
+        assert_eq!(
+            split_side("harma", "Lähtöalue A Koulukatu, Mannerheiminpuisto"),
+            ("Koulukatu", Some("A"))
+        );
+        assert_eq!(
+            split_side("harma", "Lähtöalue C Koulukatu, Kauppatori"),
+            ("Koulukatu", Some("C"))
+        );
+        assert_eq!(
+            split_side("hsl", "Lähtöalue A Koulukatu, Mannerheiminpuisto"),
+            ("Lähtöalue A Koulukatu, Mannerheiminpuisto", None)
+        );
+        assert_eq!(
+            split_side("oulu", "Keskusta, laituri 1"),
+            ("Keskusta, laituri 1", None)
+        );
+    }
+
+    #[test]
+    fn strips_feed_specific_place_suffixes() {
+        assert_eq!(strip_place_suffix("hsl", "Kamppi (M)"), "Kamppi");
+        assert_eq!(strip_place_suffix("hsl", "Kamppi, tulo"), "Kamppi");
+        assert_eq!(strip_place_suffix("hsl", "Kamppi (M), tulo"), "Kamppi");
+        assert_eq!(strip_place_suffix("oulu", "Kamppi (M)"), "Kamppi (M)");
+        assert_eq!(
+            strip_place_suffix("harma", "Koulukatu, lähtöalueet"),
+            "Koulukatu"
+        );
+        assert_eq!(
+            strip_place_suffix("harma", "Seinäjoen matkakeskus, päätepysäkki"),
+            "Seinäjoen matkakeskus"
+        );
+        assert_eq!(
+            strip_place_suffix("hsl", "Koulukatu, lähtöalueet"),
+            "Koulukatu, lähtöalueet"
+        );
+        assert_eq!(
+            strip_place_suffix("kotka", "Tiutinen päätepysäkki"),
+            "Tiutinen"
+        );
+        assert_eq!(
+            strip_place_suffix("linkki", "Haapaniemi päätepysäkki"),
+            "Haapaniemi"
+        );
     }
 
     #[test]

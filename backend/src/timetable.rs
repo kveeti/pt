@@ -22,6 +22,8 @@ const MAX_DELAY_SECONDS: i64 = 3 * 60 * 60;
 const HISTORY_SECONDS: i64 = 10 * 60;
 const LINE_DEPARTURE_COUNT: usize = 2;
 const DEPARTURE_COUNT: usize = 20;
+const PLACE_DEPARTURE_COUNT: usize = 40;
+const PLACE_PASSED_LIMIT: usize = 10;
 const AREA_LOOKAHEAD_SECONDS: i64 = 12 * 60 * 60;
 const AREA_MAX_LINES: usize = 40;
 pub const MAX_AREA_RADIUS_METERS: f64 = 10_000.0;
@@ -73,11 +75,19 @@ impl Mode {
     }
 }
 
+struct PlaceInfo {
+    name: String,
+    lon: f64,
+    lat: f64,
+    stops: Vec<StopIndex>,
+}
+
 #[derive(Default)]
 pub struct Timetable {
     trips: Vec<ScheduledTrip>,
     pub stops: Vec<Stop>,
     stop_indexes: HashMap<String, StopIndex>,
+    places: HashMap<String, PlaceInfo>,
     tile_stops: HashMap<(u32, u32), Vec<StopIndex>>,
     trip_ids: HashMap<String, TripIndex>,
     train_trips: HashMap<(String, u32), TripIndex>,
@@ -148,18 +158,41 @@ fn snap_display(time: i64) -> i64 {
     (time + DISPLAY_SNAP_SECONDS / 2).div_euclid(DISPLAY_SNAP_SECONDS) * DISPLAY_SNAP_SECONDS
 }
 
+fn platform_sort_key(stop: &Stop) -> (u8, &str, u32, &str) {
+    match stop.platform.as_deref() {
+        Some(p) => {
+            let split = p.find(|c: char| c.is_ascii_digit()).unwrap_or(p.len());
+            let prefix = &p[..split];
+            let num = p[split..].parse::<u32>().unwrap_or(u32::MAX);
+            (0, prefix, num, p)
+        }
+        None => (1, "", u32::MAX, stop.code.as_str()),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelDeparture {
     pub trip: String,
+    pub stop: String,
     pub route: String,
     pub mode: Mode,
     pub headsign: String,
+    pub platform: Option<String>,
     pub time: i64,
     pub live_time: Option<i64>,
     pub vehicle: Option<String>,
     pub is_passed: bool,
     pub is_canceled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceStop {
+    pub id: String,
+    pub platform: Option<String>,
+    pub code: String,
+    pub mode: Mode,
 }
 
 #[derive(Serialize)]
@@ -188,6 +221,8 @@ pub struct StopPayload {
     pub platform: Option<String>,
     pub code: String,
     pub position: [f64; 2],
+    pub place: Option<String>,
+    pub stops: Vec<PlaceStop>,
     pub departures: Vec<PanelDeparture>,
 }
 
@@ -504,7 +539,7 @@ impl Timetable {
                                     (row.stop_name.clone(), Some(platform_code.to_string()))
                                 }
                             } else {
-                                let (base, side) = split_side(&row.stop_name);
+                                let (base, side) = split_side(city, &row.stop_name);
                                 (base.to_string(), side.map(str::to_string))
                             };
                             self.stops.push(Stop {
@@ -516,6 +551,7 @@ impl Timetable {
                                 place: id.clone(),
                                 platform,
                                 mode: Mode::Bus,
+                                is_detached: false,
                                 parent: Some(parent_station)
                                     .filter(|parent| !parent.is_empty())
                                     .map(|parent| format!("{city}:{parent}")),
@@ -708,6 +744,12 @@ impl Timetable {
         Some(&self.patterns[pattern.0 as usize])
     }
 
+    pub fn stop_has_departures(&self, index: usize) -> bool {
+        self.departures
+            .get(index)
+            .is_some_and(|departures| !departures.is_empty())
+    }
+
     pub fn stop_index(&self, id: &str) -> Option<StopIndex> {
         self.stop_indexes.get(id).copied()
     }
@@ -769,10 +811,51 @@ impl Timetable {
         }
     }
 
-    pub fn stop_tile(&self, id: &str, zoom: u8) -> Option<(u32, u32)> {
-        let index = self.stop_indexes.get(id)?.0 as usize;
-        let stop = &self.stops[index];
-        Some(tile_of(zoom, stop.lon, stop.lat))
+    pub fn register_place(
+        &mut self,
+        id: String,
+        name: String,
+        lon: f64,
+        lat: f64,
+        stop_positions: Vec<usize>,
+    ) {
+        let mut stops: Vec<StopIndex> = stop_positions
+            .into_iter()
+            .map(|index| StopIndex(index as u32))
+            .collect();
+        stops.sort_by(|a, b| {
+            let sa = &self.stops[a.0 as usize];
+            let sb = &self.stops[b.0 as usize];
+            sb.mode
+                .priority()
+                .cmp(&sa.mode.priority())
+                .then_with(|| platform_sort_key(sa).cmp(&platform_sort_key(sb)))
+                .then_with(|| sa.id.cmp(&sb.id))
+        });
+        self.places.insert(id, PlaceInfo { name, lon, lat, stops });
+    }
+
+    pub fn stop_tiles(&self, id: &str, zoom: u8) -> Vec<(u32, u32)> {
+        if let Some(place) = self.places.get(id) {
+            let mut tiles: Vec<(u32, u32)> = place
+                .stops
+                .iter()
+                .map(|s| {
+                    let stop = &self.stops[s.0 as usize];
+                    tile_of(zoom, stop.lon, stop.lat)
+                })
+                .collect();
+            tiles.sort_unstable();
+            tiles.dedup();
+            return tiles;
+        }
+        match self.stop_indexes.get(id) {
+            Some(idx) => {
+                let stop = &self.stops[idx.0 as usize];
+                vec![tile_of(zoom, stop.lon, stop.lat)]
+            }
+            None => Vec::new(),
+        }
     }
 
     pub fn area_panel(
@@ -854,9 +937,11 @@ impl Timetable {
                     live.is_some_and(|l| l.is_canceled || l.skipped.contains(&position));
                 upcoming.push(PanelDeparture {
                     trip: scheduled.id.clone(),
+                    stop: stop.id.clone(),
                     route: scheduled.route.clone(),
                     mode: scheduled.mode,
                     headsign: scheduled.headsign.clone(),
+                    platform: stop.platform.clone(),
                     time,
                     live_time,
                     vehicle: live.and_then(|l| l.vehicle.clone()),
@@ -911,50 +996,86 @@ impl Timetable {
         live_trips: &HashMap<TripIndex, Arc<LiveTrip>>,
         now: i64,
     ) -> Option<StopPayload> {
-        let index = self.stop_indexes.get(id)?.0 as usize;
-        let stop = &self.stops[index];
-        let since = now - RECENT_SECONDS;
-        let scheduled = &self.departures[index];
-        let late_start = scheduled.partition_point(|(time, ..)| *time < since - MAX_DELAY_SECONDS);
-        let upcoming_start = scheduled.partition_point(|(time, ..)| *time < since);
-
-        let mut departures: Vec<PanelDeparture> = Vec::new();
-        let mut upcoming_after_start = 0usize;
-        for (idx, &(time, trip_idx, pos_u32)) in scheduled[late_start..].iter().enumerate() {
-            let trip = &self.trips[trip_idx.0 as usize];
-            let position = pos_u32 as usize;
-            let live = live_trips.get(&trip_idx);
-            let live_time = live.and_then(|l| {
-                l.departures
-                    .get(position)
-                    .copied()
-                    .flatten()
-                    .or_else(|| l.arrivals.get(position).copied().flatten())
-            });
-            let is_passed = match live {
-                Some(l) if l.is_tracked => position < l.passed_count,
-                Some(l) if position < l.passed_count => true,
-                _ => live_time.unwrap_or(time) < since,
+        let (name, platform, code, position, place_id, stop_indices, limit, is_place_view) =
+            if let Some(place) = self.places.get(id) {
+                (
+                    place.name.clone(),
+                    None,
+                    String::new(),
+                    [place.lon, place.lat],
+                    Some(id.to_string()),
+                    place.stops.as_slice(),
+                    PLACE_DEPARTURE_COUNT,
+                    true,
+                )
+            } else {
+                let stop_idx = *self.stop_indexes.get(id)?;
+                let stop = &self.stops[stop_idx.0 as usize];
+                let place_id = self
+                    .places
+                    .contains_key(&stop.place)
+                    .then(|| stop.place.clone());
+                (
+                    stop.name.clone(),
+                    stop.platform.clone(),
+                    stop.code.clone(),
+                    [stop.lon, stop.lat],
+                    place_id,
+                    std::slice::from_ref(self.stop_indexes.get(id)?),
+                    DEPARTURE_COUNT,
+                    false,
+                )
             };
-            if is_passed && live_time.unwrap_or(time) < since - HISTORY_SECONDS {
-                continue;
-            }
-            let is_canceled = live.is_some_and(|l| l.is_canceled || l.skipped.contains(&position));
-            departures.push(PanelDeparture {
-                trip: trip.id.clone(),
-                route: trip.route.clone(),
-                mode: trip.mode,
-                headsign: trip.headsign.clone(),
-                time,
-                live_time,
-                vehicle: live.and_then(|l| l.vehicle.clone()),
-                is_passed,
-                is_canceled,
-            });
-            if !is_passed && late_start + idx >= upcoming_start {
-                upcoming_after_start += 1;
-                if upcoming_after_start >= DEPARTURE_COUNT {
-                    break;
+
+        let since = now - RECENT_SECONDS;
+        let mut departures: Vec<PanelDeparture> = Vec::new();
+        for &stop_idx in stop_indices {
+            let index = stop_idx.0 as usize;
+            let stop = &self.stops[index];
+            let scheduled = &self.departures[index];
+            let late_start =
+                scheduled.partition_point(|(time, ..)| *time < since - MAX_DELAY_SECONDS);
+            let upcoming_start = scheduled.partition_point(|(time, ..)| *time < since);
+            let mut upcoming_after_start = 0usize;
+            for (idx, &(time, trip_idx, pos_u32)) in scheduled[late_start..].iter().enumerate() {
+                let trip = &self.trips[trip_idx.0 as usize];
+                let position = pos_u32 as usize;
+                let live = live_trips.get(&trip_idx);
+                let live_time = live.and_then(|l| {
+                    l.departures
+                        .get(position)
+                        .copied()
+                        .flatten()
+                        .or_else(|| l.arrivals.get(position).copied().flatten())
+                });
+                let is_passed = match live {
+                    Some(l) if l.is_tracked => position < l.passed_count,
+                    Some(l) if position < l.passed_count => true,
+                    _ => live_time.unwrap_or(time) < since,
+                };
+                if is_passed && live_time.unwrap_or(time) < since - HISTORY_SECONDS {
+                    continue;
+                }
+                let is_canceled =
+                    live.is_some_and(|l| l.is_canceled || l.skipped.contains(&position));
+                departures.push(PanelDeparture {
+                    trip: trip.id.clone(),
+                    stop: stop.id.clone(),
+                    route: trip.route.clone(),
+                    mode: trip.mode,
+                    headsign: trip.headsign.clone(),
+                    platform: stop.platform.clone(),
+                    time,
+                    live_time,
+                    vehicle: live.and_then(|l| l.vehicle.clone()),
+                    is_passed,
+                    is_canceled,
+                });
+                if !is_passed && late_start + idx >= upcoming_start {
+                    upcoming_after_start += 1;
+                    if upcoming_after_start >= limit {
+                        break;
+                    }
                 }
             }
         }
@@ -965,17 +1086,57 @@ impl Timetable {
         for d in departures {
             if d.is_passed {
                 passed.push(d);
-            } else if upcoming.len() < DEPARTURE_COUNT {
+            } else if upcoming.len() < limit {
                 upcoming.push(d);
             }
         }
+        if is_place_view && passed.len() > PLACE_PASSED_LIMIT {
+            let drain_end = passed.len() - PLACE_PASSED_LIMIT;
+            passed.drain(..drain_end);
+        }
         passed.extend(upcoming);
 
+        let departure_stops: std::collections::HashSet<&str> =
+            passed.iter().map(|d| d.stop.as_str()).collect();
+        let sibling_stops: Vec<PlaceStop> = place_id
+            .as_deref()
+            .and_then(|pid| self.places.get(pid))
+            .filter(|place| place.stops.len() > 1)
+            .map(|place| {
+                place
+                    .stops
+                    .iter()
+                    .filter(|&&s| {
+                        let idx = s.0 as usize;
+                        let stop_id = self.stops[idx].id.as_str();
+                        if stop_id == id || departure_stops.contains(stop_id) {
+                            return true;
+                        }
+                        let scheduled = &self.departures[idx];
+                        let pos =
+                            scheduled.partition_point(|(time, ..)| *time < since - HISTORY_SECONDS);
+                        pos < scheduled.len()
+                    })
+                    .map(|&s| {
+                        let stop = &self.stops[s.0 as usize];
+                        PlaceStop {
+                            id: stop.id.clone(),
+                            platform: stop.platform.clone(),
+                            code: stop.code.clone(),
+                            mode: stop.mode,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Some(StopPayload {
-            name: stop.name.clone(),
-            platform: stop.platform.clone(),
-            code: stop.code.clone(),
-            position: [stop.lon, stop.lat],
+            name,
+            platform,
+            code,
+            position,
+            place: place_id,
+            stops: sibling_stops,
             departures: passed,
         })
     }
@@ -1097,6 +1258,7 @@ mod tests {
                 place: id.to_string(),
                 platform: None,
                 mode: Mode::Bus,
+                is_detached: false,
                 parent: None,
             });
             tt.stop_indexes.insert(id.to_string(), StopIndex(i));

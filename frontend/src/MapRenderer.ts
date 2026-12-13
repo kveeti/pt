@@ -737,10 +737,16 @@ export class MapRenderer {
     const padCss = isName ? 3 : 2
 
     ctx.font = `${fontWeight} ${fontSize}px system-ui, sans-serif`
+    ctx.textAlign = "center"
+    ctx.textBaseline = "middle"
     const metrics = ctx.measureText(text)
-    const textW = Math.ceil(metrics.width)
+    const inkLeft = Number.isFinite(metrics.actualBoundingBoxLeft) ? metrics.actualBoundingBoxLeft : metrics.width / 2
+    const inkRight = Number.isFinite(metrics.actualBoundingBoxRight) ? metrics.actualBoundingBoxRight : metrics.width / 2
+    const inkAscent = Number.isFinite(metrics.actualBoundingBoxAscent) ? metrics.actualBoundingBoxAscent : fontSize * 0.4
+    const inkDescent = Number.isFinite(metrics.actualBoundingBoxDescent) ? metrics.actualBoundingBoxDescent : fontSize * 0.4
+    const textW = Math.ceil(Math.max(metrics.width, inkLeft + inkRight))
     const cssW = Math.max(1, textW + padCss * 2)
-    const cssH = Math.ceil(fontSize * 1.35) + padCss * 2
+    const cssH = Math.ceil(Math.max(fontSize * 1.35, inkAscent + inkDescent)) + padCss * 2
     const pxW = Math.min(ATLAS_WIDTH - ATLAS_PAD * 2, Math.ceil(cssW * dpr))
     const pxH = Math.min(256, Math.ceil(cssH * dpr))
 
@@ -766,8 +772,8 @@ export class MapRenderer {
     ctx.font = `${fontWeight} ${fontSize}px system-ui, sans-serif`
     ctx.textAlign = "center"
     ctx.textBaseline = "middle"
-    const cx = drawCssW / 2
-    const cy = drawCssH / 2 + (isName ? 0 : 0.35)
+    const cx = drawCssW / 2 + (isName ? 0 : (inkLeft - inkRight) / 2)
+    const cy = drawCssH / 2 + (isName ? 0 : (inkAscent - inkDescent) / 2)
 
     if (isName) {
       ctx.lineJoin = "round"

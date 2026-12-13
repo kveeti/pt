@@ -51,13 +51,16 @@ pub fn tile_of(zoom: u8, lon: f64, lat: f64) -> (u32, u32) {
     )
 }
 
-pub fn build(stops_slice: &[Stop], places: &[Place]) -> Tiles {
+pub fn build(stops_slice: &[Stop], has_departures: &[bool], places: &[Place]) -> Tiles {
     let places_by_id: HashMap<&str, &Place> = places
         .iter()
         .map(|place| (place.id.as_str(), place))
         .collect();
     let mut stop_tiles: HashMap<(u32, u32), StopTile> = HashMap::new();
-    for stop in stops_slice {
+    for (index, stop) in stops_slice.iter().enumerate() {
+        if !has_departures.get(index).copied().unwrap_or(true) {
+            continue;
+        }
         let tile = stop_tiles
             .entry(tile_of(STOP_ZOOM, stop.lon, stop.lat))
             .or_insert_with(|| StopTile {
@@ -81,7 +84,10 @@ pub fn build(stops_slice: &[Stop], places: &[Place]) -> Tiles {
         let cells_per_world = TILE_PIXELS * 2f64.powi(zoom as i32) / DOT_CELL_PIXELS;
         let mut taken = HashSet::new();
         let mut dot_tiles: HashMap<(u32, u32), Vec<u8>> = HashMap::new();
-        for stop in stops_slice {
+        for (index, stop) in stops_slice.iter().enumerate() {
+            if !has_departures.get(index).copied().unwrap_or(true) {
+                continue;
+            }
             let (x, y) = world_of(stop.lon, stop.lat);
             let cell = (
                 (x * cells_per_world).floor() as u64,

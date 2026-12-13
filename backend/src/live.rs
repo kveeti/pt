@@ -1148,7 +1148,7 @@ fn panel_watch_key(panel: &WantedPanel, snapshot: &PanelSnapshot, now: i64) -> u
             id.hash(&mut hasher);
             key.hash(&mut hasher);
             (now / PANEL_TIME_BUCKET_SECONDS).hash(&mut hasher);
-            if let Some(tile) = snapshot.network.timetable.stop_tile(id, TRIP_TILE_ZOOM) {
+            for tile in snapshot.network.timetable.stop_tiles(id, TRIP_TILE_ZOOM) {
                 snapshot.tile_versions.get(&tile).copied().unwrap_or(0).hash(&mut hasher);
             }
         }
