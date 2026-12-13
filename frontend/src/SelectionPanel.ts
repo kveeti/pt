@@ -7,7 +7,6 @@ import type { SelectedVehicle } from "./VehicleMap.ts"
 const SOON_MINUTES = 10
 const SHOWN_DELAY_SECONDS = 120
 const SHEET_GLIDE_MS = 250
-const SHEET_FLING_MS = 200
 const BUMP_MS = 250
 
 export const Departure = Schema.Struct({
@@ -193,19 +192,7 @@ const ScrollToNow = Mount.make(
             if (anchor === null) return
             scrolledKey = key
             const margin = parseFloat(getComputedStyle(anchor).scrollMarginTop) || 0
-            const listScrollable = getComputedStyle(list).overflowY !== "visible" && list.scrollHeight > list.clientHeight + 1
-            if (listScrollable) {
-              list.scrollTop += anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - margin
-              return
-            }
-            const sheet = list.closest<HTMLElement>(".sheet")
-            if (sheet === null) return
-            const platforms = sheet.querySelector<HTMLElement>(".panel-platforms")
-            const header = sheet.querySelector<HTMLElement>(".panel-header")
-            const topEl = platforms ?? header
-            const headerBottom = topEl === null ? sheet.getBoundingClientRect().top : topEl.getBoundingClientRect().bottom
-            const delta = anchor.getBoundingClientRect().top - headerBottom - margin
-            if (delta > 0) sheet.scrollTop += delta
+            list.scrollTop += anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - margin
           })
         })).pipe(Effect.forkScoped)
       return Component.noop
@@ -253,138 +240,44 @@ export const Sheet = Mount.make(
         if (card === null || half === null) return null
         return { half: half.offsetTop, full: card.offsetTop - parseFloat(getComputedStyle(card).scrollMarginTop) }
       }
-      const shiftList = (list: HTMLElement, offset: number) => {
-        list.style.translate = offset === 0 ? "" : `0 ${-offset}px`
-        list.style.clipPath = offset === 0 ? "" : `inset(${offset}px 0 0 0)`
-      }
-
       let frame = 0
-      let finish = () => {}
       const stop = () => {
         cancelAnimationFrame(frame)
         sheet.style.scrollSnapType = ""
-        const done = finish
-        finish = () => {}
-        done()
       }
-      const glide = (top: number | (() => number), onStep = (_eased: number) => {}, onEnd = () => {}) => {
+      const glide = (top: number | (() => number)) => {
         stop()
         const from = sheet.scrollTop
         const start = performance.now()
         sheet.style.scrollSnapType = "none"
-        finish = onEnd
         const step = (now: number) => {
           const progress = Math.min(1, (now - start) / SHEET_GLIDE_MS)
           const eased = 1 - (1 - progress) ** 3
           const target = typeof top === "number" ? top : top()
           sheet.scrollTop = from + (target - from) * eased
-          onStep(eased)
           if (progress < 1) frame = requestAnimationFrame(step)
           else stop()
         }
         frame = requestAnimationFrame(step)
       }
 
-      let drag: {
-        readonly list: HTMLElement
-        readonly half: number
-        readonly full: number
-        readonly offset: number
-        readonly startY: number
-        isActive: boolean
-        lastY: number
-        lastTime: number
-        velocity: number
-      } | null = null
-      const resetDrag = () => {
-        if (drag !== null && drag.isActive) {
-          shiftList(drag.list, 0)
-          sheet.scrollTop = drag.full + drag.offset
-          sheet.style.scrollSnapType = ""
-        }
-        drag = null
-      }
-      const onTouchStart = (event: TouchEvent) => {
-        stop()
-        resetDrag()
-        const touch = event.touches[0]
+      const markFull = () => {
         const points = detents()
-        const list = sheet.querySelector<HTMLElement>(".panel-list")
-        const isOnHeader = event.target instanceof Element && event.target.closest(".panel-header") !== null
-        if (!isOnHeader || event.touches.length !== 1 || touch === undefined || points === null || list === null) return
-        if (sheet.scrollTop <= points.full + 2) return
-        drag = {
-          list,
-          ...points,
-          offset: sheet.scrollTop - points.full,
-          startY: touch.clientY,
-          isActive: false,
-          lastY: touch.clientY,
-          lastTime: event.timeStamp,
-          velocity: 0
-        }
-      }
-      const onTouchMove = (event: TouchEvent) => {
-        const touch = event.touches[0]
-        if (drag === null || touch === undefined) return
-        const distance = touch.clientY - drag.startY
-        if (!drag.isActive) {
-          if (distance <= 0) {
-            drag = null
-            return
-          }
-          drag.isActive = true
-          sheet.style.scrollSnapType = "none"
-          shiftList(drag.list, drag.offset)
-        }
-        event.preventDefault()
-        sheet.scrollTop = drag.full - Math.max(0, distance)
-        drag.velocity = (touch.clientY - drag.lastY) / Math.max(1, event.timeStamp - drag.lastTime)
-        drag.lastY = touch.clientY
-        drag.lastTime = event.timeStamp
-      }
-      const markListScrolled = () => {
-        const points = detents()
-        sheet.toggleAttribute("data-list-scrolled", points !== null && sheet.scrollTop > points.full + 2)
-      }
-      const onTouchEnd = () => {
-        const ended = drag
-        drag = null
-        if (ended === null || !ended.isActive) return
-        const { list, half, full, offset } = ended
-        const projected = sheet.scrollTop - ended.velocity * SHEET_FLING_MS
-        const top = [0, half, full].reduce((best, point) =>
-          Math.abs(point - projected) < Math.abs(best - projected) ? point : best
-        )
-        if (top === full) {
-          glide(full, undefined, () => {
-            shiftList(list, 0)
-            sheet.scrollTop = full + offset
-          })
-        } else {
-          glide(top, (eased) => shiftList(list, offset * (1 - eased)), () => shiftList(list, 0))
-        }
+        sheet.toggleAttribute("data-full", points !== null && sheet.scrollTop >= points.full - 1)
       }
 
       yield* Effect.acquireRelease(
         Effect.sync(() => {
-          sheet.addEventListener("touchstart", onTouchStart, { passive: true })
-          sheet.addEventListener("touchmove", onTouchMove, { passive: false })
-          sheet.addEventListener("touchend", onTouchEnd)
-          sheet.addEventListener("touchcancel", onTouchEnd)
+          sheet.addEventListener("touchstart", stop, { passive: true })
           sheet.addEventListener("wheel", stop, { passive: true })
-          sheet.addEventListener("scroll", markListScrolled, { passive: true })
+          sheet.addEventListener("scroll", markFull, { passive: true })
         }),
         () =>
           Effect.sync(() => {
             stop()
-            resetDrag()
-            sheet.removeEventListener("touchstart", onTouchStart)
-            sheet.removeEventListener("touchmove", onTouchMove)
-            sheet.removeEventListener("touchend", onTouchEnd)
-            sheet.removeEventListener("touchcancel", onTouchEnd)
+            sheet.removeEventListener("touchstart", stop)
             sheet.removeEventListener("wheel", stop)
-            sheet.removeEventListener("scroll", markListScrolled)
+            sheet.removeEventListener("scroll", markFull)
           })
       )
 
@@ -398,7 +291,7 @@ export const Sheet = Mount.make(
         const box = isDesktop ? card?.querySelector<HTMLElement>(".panel") : card
         const half = sheet.querySelector<HTMLElement>(".sheet-half")
         if (box == null || half === null) return
-        const listScroll = isDesktop ? box.querySelector(".panel-list")?.scrollTop ?? 0 : 0
+        const listScroll = box.querySelector(".panel-list")?.scrollTop ?? 0
         const boxTop = box.getBoundingClientRect().top - listScroll
         const line = isDesktop ? innerHeight * 0.6 : sheet.clientHeight / 2
         const rows = [...box.querySelectorAll<HTMLElement>(".panel-row")]

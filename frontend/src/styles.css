@@ -260,7 +260,7 @@ main {
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  min-height: calc(100cqh - var(--sheet-line));
+  height: calc(100cqh - var(--sheet-line));
   padding-bottom: var(--bottom-gap);
   background: light-dark(white, #1c1c1e);
   border: 1px solid var(--glass-edge);
@@ -776,14 +776,15 @@ a.route-badge {
     bottom: calc(var(--sheet-folded) + 68px);
   }
 
-  .panel-header {
-    position: sticky;
-    z-index: 1;
-    top: calc(var(--sheet-line) - 1px);
+  .sheet-content,
+  .panel {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
   }
 
-  .sheet[data-list-scrolled] .panel-header {
-    touch-action: none;
+  .panel-header {
+    position: relative;
   }
 
   .panel-header::before {
@@ -803,7 +804,11 @@ a.route-badge {
   }
 
   .panel-list {
-    overflow: visible;
+    overflow: hidden;
+  }
+
+  .sheet[data-full] .panel-list {
+    overflow-y: auto;
   }
 
   .panel-anchor {
