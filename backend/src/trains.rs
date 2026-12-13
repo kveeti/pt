@@ -122,6 +122,7 @@ pub fn to_vehicle(network: &Network, location: TrainLocation) -> Option<Vehicle>
         }),
         stop_sequence: None,
         stop_status: None,
+        is_dead_reckoned: false,
     })
 }
 

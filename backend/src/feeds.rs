@@ -29,6 +29,7 @@ pub struct Vehicle {
     pub trip: Option<TripDescriptor>,
     pub stop_sequence: Option<u32>,
     pub stop_status: Option<VehicleStopStatus>,
+    pub is_dead_reckoned: bool,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +48,7 @@ struct HslPosition {
     hdg: Option<f64>,
     acc: Option<f64>,
     drst: Option<u8>,
+    loc: Option<String>,
     stop: Option<IgnoredAny>,
     start: Option<String>,
     oday: Option<String>,
@@ -155,6 +157,7 @@ pub fn parse_hsl(topic: &str, payload: &[u8]) -> Option<Input> {
             trip: Some(trip),
             stop_sequence: None,
             stop_status: None,
+            is_dead_reckoned: message.vp.loc.as_deref() == Some("DR"),
         }));
     }
 
@@ -242,6 +245,7 @@ pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
         trip: vehicle.trip,
         stop_sequence: vehicle.current_stop_sequence,
         stop_status,
+        is_dead_reckoned: false,
     }))
 }
 

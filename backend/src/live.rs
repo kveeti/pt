@@ -51,6 +51,7 @@ const PANEL_TIME_BUCKET_SECONDS: i64 = 15;
 const QUEUED_TICKS: usize = 32;
 const VEHICLE_KEEP: Duration = Duration::from_secs(2 * 60);
 const OVERVIEW_FRESH: Duration = Duration::from_secs(12);
+const COUPLED_METERS: f64 = 500.0;
 const WIDE_OVERVIEW_FRESH: Duration = Duration::from_secs(45);
 const TRAIN_FRESH: Duration = Duration::from_secs(90);
 const TRIP_KEEP_SECONDS: i64 = 30 * 60;
@@ -283,6 +284,7 @@ struct Live {
     numbers: HashMap<String, u32>,
     next_number: u32,
     vehicles: HashMap<u32, TrackedVehicle>,
+    metro_trips: HashMap<TripIndex, u32>,
     info_seq: u64,
     infos_dirty: bool,
     info_updates: Vec<(u32, VehicleMeta)>,
@@ -301,7 +303,7 @@ struct Live {
 }
 
 impl Live {
-    fn see(&mut self, vehicle: Vehicle) {
+    fn see(&mut self, mut vehicle: Vehicle) {
         let is_valid_position = vehicle.lat.is_finite()
             && vehicle.lon.is_finite()
             && (-90.0..=90.0).contains(&vehicle.lat)
@@ -329,6 +331,21 @@ impl Live {
             }
         };
         let previous = self.vehicles.get(&number);
+        if previous.is_some_and(|previous| previous.time > vehicle.time) {
+            return;
+        }
+        let mut vehicle_time = vehicle_time;
+        if vehicle.is_dead_reckoned
+            && let Some(previous) = previous
+            && let Ok(previous_time) = i64::try_from(previous.time)
+        {
+            vehicle.lat = previous.lat;
+            vehicle.lon = previous.lon;
+            vehicle.time = previous.time;
+            vehicle.speed = previous.speed;
+            vehicle.heading = None;
+            vehicle_time = previous_time;
+        }
 
         let timetable = &self.network.timetable;
         let trip = vehicle
@@ -394,6 +411,28 @@ impl Live {
                     }
                 }
                 return;
+            }
+            if vehicle.mode == "metro" {
+                let is_coupled_double = self.metro_trips.get(&trip).is_some_and(|&shown| {
+                    shown != number
+                        && self.vehicles.get(&shown).is_some_and(|other| {
+                            other.trip == Some(trip)
+                                && is_vehicle_fresh(other, Instant::now(), OVERVIEW_FRESH)
+                                && meters_between([other.lon, other.lat], [vehicle.lon, vehicle.lat])
+                                    <= COUPLED_METERS
+                        })
+                });
+                if is_coupled_double {
+                    if let Some(removed) = self.vehicles.remove(&number) {
+                        self.vehicle_details.remove(&removed.id);
+                        self.infos_dirty = true;
+                        if let Some(old_trip) = removed.trip {
+                            self.panel_dirty_trips.insert(old_trip);
+                        }
+                    }
+                    return;
+                }
+                self.metro_trips.insert(trip, number);
             }
         }
         let distance = located.as_ref().map(|located| located.distance);
@@ -719,6 +758,7 @@ impl Live {
         self.network = network;
         self.tracked.clear();
         self.panel_dirty_trips.clear();
+        self.metro_trips.clear();
         self.trip_tiles_cache.clear();
         self.panel_seq += 1;
         self.panel_reset_dirty = true;
@@ -966,6 +1006,8 @@ impl Live {
         if self.tick % FORGET_TICKS == 0 {
             let cutoff = Utc::now().timestamp() - TRIP_KEEP_SECONDS;
             self.tracked.retain(|_, trip| trip.updated_at >= cutoff);
+            self.metro_trips
+                .retain(|_, number| self.vehicles.contains_key(number));
         }
 
         let regional_updated = self.tick % REGIONAL_OVERVIEW_TICKS == 0;
@@ -1431,6 +1473,7 @@ pub async fn run(
         tracked: HashMap::new(),
         numbers: HashMap::new(),
         next_number: 0,
+        metro_trips: HashMap::new(),
         vehicles: HashMap::new(),
         info_seq: 0,
         infos_dirty: false,

@@ -5,6 +5,7 @@ export interface Shape {
 
 export interface Sample {
   readonly time: number
+  readonly mode: string
   readonly lon: number
   readonly lat: number
   readonly speed: number | null
@@ -20,6 +21,7 @@ export interface Sample {
 export interface Report {
   readonly time: number
   readonly sentAt: number
+  readonly seenAt: number
   readonly lon: number
   readonly lat: number
   readonly lonPerMs: number
@@ -31,6 +33,7 @@ export interface Report {
   readonly acceleration: number
   readonly maxPredictMs: number
   readonly correctionSeconds: number
+  readonly maxBacktrackMeters: number
   readonly isDoorOpen: boolean
   readonly isAtStop: boolean
 }
@@ -65,7 +68,6 @@ const CORRECTION_GAPS = 0.3
 const MIN_TIMING_SPEED = 3
 const SPEED_SMOOTHING_MS = 6000
 const MAX_TIME_SHIFT_MS = 4000
-const MAX_BACKTRACK_METERS = 50
 const SNAP_METERS = 150
 const SNAP_SECONDS = 10
 const MIN_ACCELERATION = -3
@@ -80,6 +82,29 @@ const SMOOTHING_SAMPLES = 8
 const SMOOTHING_WEIGHT = (SMOOTHING_SAMPLES + 1) ** 2
 const HEADING_SPAN_METERS = 15
 const HEADING_OFFSET = HEADING_SPAN_METERS / SMOOTHING_STEP_METERS
+
+interface Profile {
+  readonly positionStepMeters: number | null
+  readonly predictMs: number | null
+  readonly correctionSeconds: number | null
+  readonly maxBacktrackMeters: number
+}
+
+const DEFAULT_PROFILE: Profile = {
+  positionStepMeters: null,
+  predictMs: null,
+  correctionSeconds: null,
+  maxBacktrackMeters: 50
+}
+
+const METRO_PROFILE: Profile = {
+  positionStepMeters: 50,
+  predictMs: 9000,
+  correctionSeconds: 4,
+  maxBacktrackMeters: 200
+}
+
+const profileFor = (mode: string) => mode === "metro" ? METRO_PROFILE : DEFAULT_PROFILE
 
 const MOVING: Plan = { kind: "moving" }
 const STOPPED_AT_STOP: Plan = { kind: "stopped", isAtStop: true }
@@ -107,6 +132,22 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
   const stopDistance = sample.stopDistance !== null && sample.stopDistance !== undefined && Number.isFinite(sample.stopDistance)
     ? sample.stopDistance
     : null
+  const profile = profileFor(sample.mode)
+  const { positionStepMeters } = profile
+  const isStepped = positionStepMeters !== null &&
+    previous !== undefined &&
+    shape !== null &&
+    previous.shape === shape &&
+    distance !== null &&
+    previous.distance !== null
+  if (isStepped) {
+    const moved = distance - previous.distance!
+    const isSameStep = Math.abs(moved) < 0.5
+    if (isSameStep) return { ...previous, seenAt: sample.time * 1000, speed: speed ?? previous.speed, isDoorOpen, isAtStop, stopDistance }
+    const isStaleStep = moved < 0 && moved > -2 * positionStepMeters
+    if (isStaleStep) return previous
+  }
+
   const isRepeat = previous !== undefined &&
     lon === previous.lon &&
     lat === previous.lat &&
@@ -120,7 +161,9 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
   const sentAt = sample.time * 1000
   const averageSpeed = previous === undefined || speed === null ? 0 : (speed + previous.speed) / 2
   const travelled = isSameShape && distance !== null && previous.distance !== null ? distance - previous.distance : 0
-  const time = previous !== undefined && travelled > 0 && averageSpeed > MIN_TIMING_SPEED
+  const time = isStepped
+    ? Math.min(sentAt, Math.max(previous.time, (previous.seenAt + sentAt) / 2))
+    : previous !== undefined && travelled > 0 && averageSpeed > MIN_TIMING_SPEED
     ? Math.min(sentAt, Math.max(sentAt - MAX_TIME_SHIFT_MS, previous.sentAt + travelled / averageSpeed * 1000))
     : sentAt
   const elapsed = previous === undefined ? 0 : time - previous.time
@@ -164,6 +207,7 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
   return {
     time,
     sentAt,
+    seenAt: sentAt,
     lon,
     lat,
     lonPerMs,
@@ -173,8 +217,9 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     stopDistance,
     speed: metersPerSecond,
     acceleration,
-    maxPredictMs: Math.max(0, sentAt - time) + (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS))),
-    correctionSeconds: Math.min(MAX_CORRECTION_SECONDS, Math.max(MIN_CORRECTION_SECONDS, sentGap / 1000 * CORRECTION_GAPS)),
+    maxPredictMs: Math.max(0, sentAt - time) + (profile.predictMs ?? (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS)))),
+    correctionSeconds: profile.correctionSeconds ?? Math.min(MAX_CORRECTION_SECONDS, Math.max(MIN_CORRECTION_SECONDS, sentGap / 1000 * CORRECTION_GAPS)),
+    maxBacktrackMeters: profile.maxBacktrackMeters,
     isDoorOpen,
     isAtStop
   }
@@ -306,7 +351,7 @@ export const step = (motion: Motion, report: Report, shape: Shape | null, plan: 
     const dt = Math.min(frameSeconds, report.correctionSeconds)
     const error = target - motion.distance
     const speed = expectedSpeed + error / report.correctionSeconds
-    const isBacktracking = error < -MAX_BACKTRACK_METERS || plan.kind === "stopped"
+    const isBacktracking = error < -report.maxBacktrackMeters || plan.kind === "stopped"
     nextDistance = Math.min(length, Math.max(0, motion.distance + (isBacktracking ? speed : Math.max(0, speed)) * dt))
   }
   motion.distance = nextDistance
