@@ -29,6 +29,7 @@ struct StopRecord {
 pub struct TrackedTrip {
     pub is_canceled: bool,
     pub predictions: Vec<Option<Prediction>>,
+    pub tracks: Vec<Option<String>>,
     pub updated_at: i64,
     is_authoritative_stops: bool,
     passed_count: usize,
@@ -72,6 +73,16 @@ impl TrackedTrip {
 
     pub fn is_authoritative_stops(&self) -> bool {
         self.is_authoritative_stops
+    }
+
+    pub fn is_arrived_at(&self, position: usize) -> bool {
+        self.records
+            .get(position)
+            .is_some_and(|r| r.arrival.is_some() && r.departure.is_none() && !r.is_skipped)
+    }
+
+    pub fn is_skipped(&self, position: usize) -> bool {
+        self.records.get(position).is_some_and(|r| r.is_skipped)
     }
 
     pub fn has_ended(&self, stop_times: &[StopTime]) -> bool {

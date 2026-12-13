@@ -152,6 +152,12 @@ pub struct LiveTrip {
     pub arrivals: Vec<Option<i64>>,
     pub departures: Vec<Option<i64>>,
     pub skipped: Vec<usize>,
+    pub tracks: Vec<Option<String>>,
+}
+
+fn live_platform(live: Option<&Arc<LiveTrip>>, position: usize, stop: &Stop) -> Option<String> {
+    live.and_then(|l| l.tracks.get(position).cloned().flatten())
+        .or_else(|| stop.platform.clone())
 }
 
 fn snap_display(time: i64) -> i64 {
@@ -193,6 +199,8 @@ pub struct PlaceStop {
     pub platform: Option<String>,
     pub code: String,
     pub mode: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -203,7 +211,8 @@ pub struct PanelLine {
     pub headsign: String,
     pub stop: String,
     pub stop_name: String,
-    pub stop_platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_heading: Option<u16>,
     pub departures: Vec<PanelDeparture>,
 }
 
@@ -220,6 +229,8 @@ pub struct StopPayload {
     pub name: String,
     pub platform: Option<String>,
     pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<u16>,
     pub position: [f64; 2],
     pub place: Option<String>,
     pub stops: Vec<PlaceStop>,
@@ -318,6 +329,7 @@ impl Timetable {
         today: NaiveDate,
         shapes: &HashMap<String, Shape>,
         national_stops: &mut HashMap<String, Vec<StopIndex>>,
+        heading_sums: &mut Vec<(f64, f64, u32)>,
         mut on_trip: impl FnMut(&Trip),
     ) -> anyhow::Result<()> {
         let city = source.id;
@@ -552,6 +564,7 @@ impl Timetable {
                                 platform,
                                 mode: Mode::Bus,
                                 is_detached: false,
+                                heading: None,
                                 parent: Some(parent_station)
                                     .filter(|parent| !parent.is_empty())
                                     .map(|parent| format!("{city}:{parent}")),
@@ -590,6 +603,7 @@ impl Timetable {
         }
 
         self.departures.resize_with(self.stops.len(), Vec::new);
+        heading_sums.resize(self.stops.len(), (0.0, 0.0, 0));
         let mut patterns: HashMap<(String, Vec<StopIndex>), PatternIndex> = HashMap::new();
         for instance in &instances {
             let trip = &mut self.trips[instance.trip.0 as usize];
@@ -619,9 +633,19 @@ impl Timetable {
                                 [stop.lon, stop.lat]
                             })
                             .collect();
+                        let distances = shape.place(&points);
+                        let boarding = stops.len().saturating_sub(1);
+                        for i in 0..boarding {
+                            if let Some(rad) = shape.heading_at(distances[i]) {
+                                let sum = &mut heading_sums[stops[i].0 as usize];
+                                sum.0 += rad.sin();
+                                sum.1 += rad.cos();
+                                sum.2 += 1;
+                            }
+                        }
                         self.patterns.push(Pattern {
                             shape: shape_key.clone(),
-                            distances: shape.place(&points),
+                            distances,
                         });
                         PatternIndex(self.patterns.len() as u32 - 1)
                     });
@@ -808,6 +832,7 @@ impl Timetable {
                 .filter(|(_, status)| status.is_skipped)
                 .map(|(position, _)| position)
                 .collect(),
+            tracks: tracked.tracks.clone(),
         }
     }
 
@@ -941,7 +966,7 @@ impl Timetable {
                     route: scheduled.route.clone(),
                     mode: scheduled.mode,
                     headsign: scheduled.headsign.clone(),
-                    platform: stop.platform.clone(),
+                    platform: live_platform(live, position, stop),
                     time,
                     live_time,
                     vehicle: live.and_then(|l| l.vehicle.clone()),
@@ -962,7 +987,7 @@ impl Timetable {
                             headsign: departure.headsign.clone(),
                             stop: stop.id.clone(),
                             stop_name: stop.name.clone(),
-                            stop_platform: stop.platform.clone(),
+                            stop_heading: stop.heading,
                             departures: vec![departure],
                         });
                     }
@@ -996,12 +1021,13 @@ impl Timetable {
         live_trips: &HashMap<TripIndex, Arc<LiveTrip>>,
         now: i64,
     ) -> Option<StopPayload> {
-        let (name, platform, code, position, place_id, stop_indices, limit, is_place_view) =
+        let (name, platform, code, heading, position, place_id, stop_indices, limit, is_place_view) =
             if let Some(place) = self.places.get(id) {
                 (
                     place.name.clone(),
                     None,
                     String::new(),
+                    None,
                     [place.lon, place.lat],
                     Some(id.to_string()),
                     place.stops.as_slice(),
@@ -1019,6 +1045,7 @@ impl Timetable {
                     stop.name.clone(),
                     stop.platform.clone(),
                     stop.code.clone(),
+                    stop.heading,
                     [stop.lon, stop.lat],
                     place_id,
                     std::slice::from_ref(self.stop_indexes.get(id)?),
@@ -1064,7 +1091,7 @@ impl Timetable {
                     route: trip.route.clone(),
                     mode: trip.mode,
                     headsign: trip.headsign.clone(),
-                    platform: stop.platform.clone(),
+                    platform: live_platform(live, position, stop),
                     time,
                     live_time,
                     vehicle: live.and_then(|l| l.vehicle.clone()),
@@ -1124,6 +1151,7 @@ impl Timetable {
                             platform: stop.platform.clone(),
                             code: stop.code.clone(),
                             mode: stop.mode,
+                            heading: stop.heading,
                         }
                     })
                     .collect()
@@ -1134,6 +1162,7 @@ impl Timetable {
             name,
             platform,
             code,
+            heading,
             position,
             place: place_id,
             stops: sibling_stops,
@@ -1176,7 +1205,7 @@ impl Timetable {
                 PanelTripStop {
                     id: stop.id.clone(),
                     name: stop.name.clone(),
-                    platform: stop.platform.clone(),
+                    platform: live_platform(live, position, stop),
                     position: [stop.lon, stop.lat],
                     arrival,
                     departure,
@@ -1202,6 +1231,10 @@ impl Timetable {
 
     pub fn trip_id(&self, trip: TripIndex) -> &str {
         &self.trips[trip.0 as usize].id
+    }
+
+    pub fn trip_route(&self, trip: TripIndex) -> &str {
+        &self.trips[trip.0 as usize].route
     }
 
     pub fn stop_positions(&self, trip: TripIndex) -> impl Iterator<Item = [f64; 2]> {
@@ -1259,6 +1292,7 @@ mod tests {
                 platform: None,
                 mode: Mode::Bus,
                 is_detached: false,
+                heading: None,
                 parent: None,
             });
             tt.stop_indexes.insert(id.to_string(), StopIndex(i));

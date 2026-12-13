@@ -19,7 +19,7 @@ use crate::timetable::{
     AreaPayload, LiveTrip, MAX_AREA_RADIUS_METERS, Mode, StopPayload, TripIndex, TripPayload,
 };
 use crate::tracker::{Observation, StopEvent, StopEventKind, TrackedTrip};
-use crate::trains::{self, Train};
+use crate::trains::{self, Train, TrainLocation};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const TRIP_TICKS: u64 = 10;
@@ -34,7 +34,7 @@ const WIDE_WILDCARD: &str = "6/*";
 const WIDE_TILE_PIXELS: f64 = 512.0;
 const WIDE_CELL_PIXELS: f64 = 4.0;
 const MAX_DATAGRAM_BYTES: usize = 1000;
-const DETAIL_RECORD_BYTES: usize = 33;
+const DETAIL_RECORD_BYTES: usize = 37;
 const OVERVIEW_RECORD_BYTES: usize = 24;
 const MAX_SHAPE_BATCH_KEYS: usize = 64;
 const MAX_SHAPE_REQUEST_BYTES: usize = 16 * 1024;
@@ -51,6 +51,8 @@ const PANEL_TIME_BUCKET_SECONDS: i64 = 15;
 const QUEUED_TICKS: usize = 32;
 const VEHICLE_KEEP: Duration = Duration::from_secs(2 * 60);
 const OVERVIEW_FRESH: Duration = Duration::from_secs(12);
+const WIDE_OVERVIEW_FRESH: Duration = Duration::from_secs(45);
+const TRAIN_FRESH: Duration = Duration::from_secs(90);
 const TRIP_KEEP_SECONDS: i64 = 30 * 60;
 const OVERVIEW_KIND: u8 = 0;
 const DETAIL_KIND: u8 = 1;
@@ -80,6 +82,7 @@ pub enum Input {
     },
     TrainUpdate(Train),
     TrainSnapshot(Vec<Train>),
+    TrainLocation(TrainLocation),
     Reset(Arc<Network>),
     Join(oneshot::Sender<Joined>),
     Snapshot {
@@ -349,7 +352,7 @@ impl Live {
             previous
                 .filter(|previous| previous.trip == trip)
                 .and_then(|previous| previous.located.as_ref()),
-            vehicle.mode == "train",
+            &vehicle.mode,
         );
         let now = vehicle_time.max(wall_now);
         if let Some(trip) = trip {
@@ -526,12 +529,36 @@ impl Live {
             }
         };
 
-        let mut detail = Vec::with_capacity(33);
+        let mut effective_is_at_stop = vehicle.is_at_stop;
+        let mut stop_distance: Option<f64> = None;
+        if matches!(vehicle.mode.as_str(), "train" | "metro")
+            && let (Some(trip), Some(pattern), Some(cur_dist)) = (trip, pattern, distance)
+        {
+            let tracked_trip = self.tracked.get(&trip);
+            let start_pos = tracked_trip.map_or(0, |t| t.passed_count());
+            for pos in start_pos..pattern.distances.len() {
+                if tracked_trip.is_some_and(|t| t.is_skipped(pos)) {
+                    continue;
+                }
+                let target_dist = pattern.distances[pos];
+                if tracked_trip.is_some_and(|t| t.is_arrived_at(pos)) {
+                    effective_is_at_stop = Some(true);
+                    stop_distance = Some(target_dist);
+                    break;
+                }
+                if target_dist >= cur_dist - 20.0 {
+                    stop_distance = Some(target_dist);
+                    break;
+                }
+            }
+        }
+
+        let mut detail = Vec::with_capacity(DETAIL_RECORD_BYTES);
         detail.extend(number.to_le_bytes());
         let flags = vehicle.is_door_open.is_some() as u8
             | ((vehicle.is_door_open == Some(true)) as u8) << 1
-            | (vehicle.is_at_stop.is_some() as u8) << 2
-            | ((vehicle.is_at_stop == Some(true)) as u8) << 3;
+            | (effective_is_at_stop.is_some() as u8) << 2
+            | ((effective_is_at_stop == Some(true)) as u8) << 3;
         detail.push(flags);
         detail.extend(((vehicle.lat * 1e7).round() as i32).to_le_bytes());
         detail.extend(((vehicle.lon * 1e7).round() as i32).to_le_bytes());
@@ -541,6 +568,7 @@ impl Live {
             vehicle.heading,
             vehicle.acceleration,
             distance,
+            stop_distance,
         ] {
             detail.extend((value.unwrap_or(f64::NAN) as f32).to_le_bytes());
         }
@@ -670,6 +698,8 @@ impl Live {
         let tracked = self.tracked.entry(matched.trip).or_default();
         let before_passed = tracked.passed_count();
         let before_canceled = tracked.is_canceled;
+        let is_tracks_changed = tracked.tracks != matched.tracks;
+        tracked.tracks = matched.tracks;
         tracked.apply_authoritative_stops(
             stop_times,
             matched.is_canceled,
@@ -677,7 +707,10 @@ impl Live {
             matched.predictions,
             now,
         );
-        if tracked.passed_count() != before_passed || tracked.is_canceled != before_canceled {
+        if tracked.passed_count() != before_passed
+            || tracked.is_canceled != before_canceled
+            || is_tracks_changed
+        {
             self.panel_dirty_trips.insert(matched.trip);
         }
     }
@@ -766,7 +799,7 @@ impl Live {
             let now = Instant::now();
             let wanted_tiles: HashSet<&str> = tiles.iter().map(String::as_str).collect();
             for (&number, vehicle) in &self.vehicles {
-                if now.saturating_duration_since(vehicle.seen_at) >= OVERVIEW_FRESH {
+                if !is_vehicle_fresh(vehicle, now, WIDE_OVERVIEW_FRESH) {
                     continue;
                 }
                 if wanted_tiles.contains(vehicle.detail_tile.as_str()) {
@@ -1008,13 +1041,22 @@ fn overview_record(number: u32, vehicle: &TrackedVehicle) -> Vec<u8> {
     record
 }
 
+fn is_vehicle_fresh(vehicle: &TrackedVehicle, now: Instant, default_fresh: Duration) -> bool {
+    let limit = if vehicle.info.mode == "train" {
+        TRAIN_FRESH
+    } else {
+        default_fresh
+    };
+    now.saturating_duration_since(vehicle.seen_at) < limit
+}
+
 fn build_regional_overview(
     vehicles: &HashMap<u32, TrackedVehicle>,
     now: Instant,
 ) -> TileDatagrams {
     let mut by_tile: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
     for (number, vehicle) in vehicles {
-        if now.saturating_duration_since(vehicle.seen_at) >= OVERVIEW_FRESH {
+        if !is_vehicle_fresh(vehicle, now, OVERVIEW_FRESH) {
             continue;
         }
         by_tile
@@ -1033,7 +1075,7 @@ fn build_wide_overview(vehicles: &HashMap<u32, TrackedVehicle>, now: Instant) ->
         WIDE_TILE_PIXELS * 2f64.powi(WIDE_OVERVIEW_ZOOM as i32) / WIDE_CELL_PIXELS;
     let mut best: HashMap<(u64, u64, &str), (u32, &TrackedVehicle)> = HashMap::new();
     for (number, vehicle) in vehicles {
-        if now.saturating_duration_since(vehicle.seen_at) >= OVERVIEW_FRESH {
+        if !is_vehicle_fresh(vehicle, now, WIDE_OVERVIEW_FRESH) {
             continue;
         }
         let (wx, wy) = tiles::world_of(vehicle.lon, vehicle.lat);
@@ -1437,6 +1479,11 @@ pub async fn run(
                 Some(Input::TrainSnapshot(trains)) => {
                     for train in trains {
                         live.update_train(train);
+                    }
+                }
+                Some(Input::TrainLocation(location)) => {
+                    if let Some(vehicle) = trains::to_vehicle(&live.network, location) {
+                        live.see(vehicle);
                     }
                 }
                 Some(Input::Reset(next)) => {

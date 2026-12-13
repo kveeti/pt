@@ -4,15 +4,38 @@ use chrono::DateTime;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use crate::feeds::Vehicle;
 use crate::gtfs::Network;
 use crate::live::Input;
+use crate::realtime::TripDescriptor;
 use crate::timetable::TripIndex;
 use crate::tracker::{Prediction, StopEvent, StopEventKind};
 
 pub const MQTT_HOST: &str = "rata-mqtt.digitraffic.fi";
-pub const MQTT_TOPICS: &[&str] = &["trains/+/+/Commuter/#", "trains/+/+/Long-distance/#"];
+pub const MQTT_TOPICS: &[&str] = &[
+    "trains/+/+/Commuter/#",
+    "trains/+/+/Long-distance/#",
+    "train-locations/#",
+];
 pub const MAX_PACKET_SIZE: usize = 1024 * 1024;
 const LIVE_TRAINS_URL: &str = "https://rata.digitraffic.fi/api/v1/live-trains";
+const TRAIN_LOCATIONS_URL: &str = "https://rata.digitraffic.fi/api/v1/train-locations/latest/";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainLocation {
+    pub train_number: u32,
+    pub departure_date: String,
+    pub timestamp: String,
+    #[serde(default)]
+    pub speed: Option<f64>,
+    pub location: GeoPoint,
+}
+
+#[derive(Deserialize)]
+pub struct GeoPoint {
+    pub coordinates: [f64; 2],
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +62,8 @@ pub struct Row {
     pub cancelled: bool,
     pub live_estimate_time: Option<String>,
     pub actual_time: Option<String>,
+    #[serde(default)]
+    pub commercial_track: Option<String>,
 }
 
 pub struct MatchedTrain {
@@ -46,11 +71,58 @@ pub struct MatchedTrain {
     pub is_canceled: bool,
     pub events: Vec<StopEvent>,
     pub predictions: Vec<Option<Prediction>>,
+    pub tracks: Vec<Option<String>>,
 }
 
-pub fn parse_mqtt(_topic: &str, payload: &[u8]) -> Option<Input> {
+pub fn parse_mqtt(topic: &str, payload: &[u8]) -> Option<Input> {
+    if topic.starts_with("train-locations/") {
+        let location: TrainLocation = serde_json::from_slice(payload).ok()?;
+        return Some(Input::TrainLocation(location));
+    }
     let train: Train = serde_json::from_slice(payload).ok()?;
     Some(Input::TrainUpdate(train))
+}
+
+pub fn to_vehicle(network: &Network, location: TrainLocation) -> Option<Vehicle> {
+    let trip = network
+        .timetable
+        .find_train(&location.departure_date, location.train_number)?;
+    let time = parse_time(&location.timestamp).and_then(|t| u64::try_from(t).ok())?;
+    let day = location.departure_date.replace('-', "");
+    let full_trip_id = network.timetable.trip_id(trip);
+    let prefix = format!("digitraffic:{day}:");
+    let raw_trip_id = full_trip_id
+        .strip_prefix(&prefix)
+        .unwrap_or(full_trip_id)
+        .to_string();
+    let route = network.timetable.trip_route(trip).to_string();
+    let [lon, lat] = location.location.coordinates;
+    let speed = location
+        .speed
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|kmh| kmh / 3.6);
+
+    Some(Vehicle {
+        id: format!("digitraffic:{}:{day}", location.train_number),
+        city: "digitraffic".to_string(),
+        mode: "train".to_string(),
+        route,
+        lat,
+        lon,
+        time,
+        speed,
+        heading: None,
+        acceleration: None,
+        is_door_open: None,
+        is_at_stop: None,
+        trip: Some(TripDescriptor {
+            trip_id: Some(raw_trip_id),
+            start_date: Some(day),
+            ..Default::default()
+        }),
+        stop_sequence: None,
+        stop_status: None,
+    })
 }
 
 pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSender<Input>) {
@@ -79,6 +151,12 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
                     .collect();
                 eprintln!("digitraffic-trains: loaded {} live trains", passenger.len());
                 let _ = inputs.send(Input::TrainSnapshot(passenger));
+                if let Ok(locations) = fetch_train_locations(&client).await {
+                    eprintln!("digitraffic-trains: loaded {} train locations", locations.len());
+                    for location in locations {
+                        let _ = inputs.send(Input::TrainLocation(location));
+                    }
+                }
                 return;
             }
             Err(error) => {
@@ -100,6 +178,17 @@ async fn fetch_live_trains(client: &reqwest::Client) -> anyhow::Result<Vec<Train
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+async fn fetch_train_locations(client: &reqwest::Client) -> anyhow::Result<Vec<TrainLocation>> {
+    let bytes = client
+        .get(TRAIN_LOCATIONS_URL)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 pub fn match_train(network: &Network, train: Train) -> Option<MatchedTrain> {
     let trip = network
         .timetable
@@ -109,18 +198,23 @@ pub fn match_train(network: &Network, train: Train) -> Option<MatchedTrain> {
         .stop_ids(trip)
         .map(station_code)
         .collect();
-    let (events, predictions) = match_rows(&stations, &train.time_table_rows);
+    let (events, predictions, tracks) = match_rows(&stations, &train.time_table_rows);
 
     Some(MatchedTrain {
         trip,
         is_canceled: train.cancelled,
         events,
         predictions,
+        tracks,
     })
 }
 
-fn match_rows(stations: &[&str], rows: &[Row]) -> (Vec<StopEvent>, Vec<Option<Prediction>>) {
+fn match_rows(
+    stations: &[&str],
+    rows: &[Row],
+) -> (Vec<StopEvent>, Vec<Option<Prediction>>, Vec<Option<String>>) {
     let mut events = Vec::new();
+    let mut tracks: Vec<Option<String>> = vec![None; stations.len()];
     let mut predictions: Vec<Option<Prediction>> = vec![None; stations.len()];
     let mut has_departure = vec![false; stations.len()];
     let mut cancelled_rows = vec![0u8; stations.len()];
@@ -162,6 +256,9 @@ fn match_rows(stations: &[&str], rows: &[Row]) -> (Vec<StopEvent>, Vec<Option<Pr
             continue;
         }
         active_rows[position] = active_rows[position].saturating_add(1);
+        if let Some(track) = row.commercial_track.as_deref().filter(|track| !track.is_empty()) {
+            tracks[position] = Some(track.to_string());
+        }
         if let Some(actual) = row.actual_time.as_deref().and_then(parse_time) {
             events.push(StopEvent {
                 position,
@@ -189,7 +286,7 @@ fn match_rows(stations: &[&str], rows: &[Row]) -> (Vec<StopEvent>, Vec<Option<Pr
         }
     }
 
-    (events, predictions)
+    (events, predictions, tracks)
 }
 
 fn station_code(stop_id: &str) -> &str {
@@ -222,6 +319,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: None,
                 actual_time: Some("2026-12-10T10:00:10.000Z".into()),
+                commercial_track: None,
             },
             Row {
                 station_short_code: "PSL".into(),
@@ -230,6 +328,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: None,
                 actual_time: Some("2026-12-10T10:04:00.000Z".into()),
+                commercial_track: None,
             },
             Row {
                 station_short_code: "PSL".into(),
@@ -238,6 +337,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: None,
                 actual_time: Some("2026-12-10T10:04:30.000Z".into()),
+                commercial_track: None,
             },
             Row {
                 station_short_code: "PAU".into(),
@@ -246,6 +346,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: None,
                 actual_time: Some("2026-12-10T10:06:00.000Z".into()),
+                commercial_track: None,
             },
             Row {
                 station_short_code: "LEN".into(),
@@ -254,6 +355,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: Some("2026-12-10T10:25:00.000Z".into()),
                 actual_time: None,
+                commercial_track: None,
             },
             Row {
                 station_short_code: "LEN".into(),
@@ -262,6 +364,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: Some("2026-12-10T10:25:30.000Z".into()),
                 actual_time: None,
+                commercial_track: None,
             },
             Row {
                 station_short_code: "PSL".into(),
@@ -270,6 +373,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: Some("2026-12-10T10:50:00.000Z".into()),
                 actual_time: None,
+                commercial_track: None,
             },
             Row {
                 station_short_code: "PSL".into(),
@@ -278,6 +382,7 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: Some("2026-12-10T10:50:30.000Z".into()),
                 actual_time: None,
+                commercial_track: None,
             },
             Row {
                 station_short_code: "HKI".into(),
@@ -286,10 +391,11 @@ mod tests {
                 cancelled: false,
                 live_estimate_time: Some("2026-12-10T10:55:00.000Z".into()),
                 actual_time: None,
+                commercial_track: None,
             },
         ];
 
-        let (events, predictions) = match_rows(&stations, &rows);
+        let (events, predictions, _) = match_rows(&stations, &rows);
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].position, 0);
         assert_eq!(events[0].kind, StopEventKind::Departed);
@@ -303,5 +409,19 @@ mod tests {
         assert!(predictions[3].unwrap().departure.is_some());
         assert!(predictions[4].unwrap().arrival.is_some());
         assert!(predictions[4].unwrap().departure.is_none());
+    }
+
+    #[test]
+    fn parses_train_location_mqtt_payload() {
+        let payload = br#"{"accuracy":0,"isGpsLocation":true,"location":{"type":"Point","coordinates":[25.513308,64.909143]},"speed":91,"trainNumber":265,"departureDate":"2026-12-12","timestamp":"2026-12-13T02:33:53Z"}"#;
+        let Some(Input::TrainLocation(loc)) = parse_mqtt("train-locations/2026-12-12/265", payload)
+        else {
+            panic!("expected TrainLocation");
+        };
+        assert_eq!(loc.train_number, 265);
+        assert_eq!(loc.departure_date, "2026-12-12");
+        assert_eq!(loc.speed, Some(91.0));
+        assert!((loc.location.coordinates[0] - 25.513308).abs() < 1e-6);
+        assert!((loc.location.coordinates[1] - 64.909143).abs() < 1e-6);
     }
 }

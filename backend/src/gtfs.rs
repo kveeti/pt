@@ -11,7 +11,8 @@ use crate::timetable::{Mode, StopIndex, Timetable};
 
 const METERS_PER_DEGREE: f64 = 111_320.0;
 const MAX_OFFSET_METERS: f64 = 40.0;
-const TRAIN_MAX_OFFSET_METERS: f64 = 20.0;
+const TRAIN_MAX_OFFSET_METERS: f64 = 45.0;
+const METRO_MAX_OFFSET_METERS: f64 = 60.0;
 const STICKY_METERS: f64 = 20.0;
 const JUMP_COST: f64 = 0.1;
 const WINDOW_BEHIND_METERS: f64 = 200.0;
@@ -175,6 +176,8 @@ pub struct Stop {
     pub mode: Mode,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_detached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<u16>,
     #[serde(skip)]
     pub parent: Option<String>,
 }
@@ -314,6 +317,51 @@ impl Shape {
         (offset, distance)
     }
 
+    fn point_at(&self, distance: f64) -> Option<[f64; 2]> {
+        if self.coordinates.is_empty() {
+            return None;
+        }
+        if distance <= 0.0 || self.coordinates.len() == 1 {
+            return Some(self.coordinates[0]);
+        }
+        let last = self.coordinates.len() - 1;
+        if distance >= self.distances[last] {
+            return Some(self.coordinates[last]);
+        }
+        let idx = self
+            .distances
+            .partition_point(|&d| d < distance)
+            .saturating_sub(1)
+            .min(last - 1);
+        let d0 = self.distances[idx];
+        let d1 = self.distances[idx + 1];
+        let t = if d1 > d0 {
+            ((distance - d0) / (d1 - d0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = self.coordinates[idx];
+        let b = self.coordinates[idx + 1];
+        Some([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+    }
+
+    pub fn heading_at(&self, distance: f64) -> Option<f64> {
+        let total = *self.distances.last()?;
+        let ahead = (distance + 25.0).min(total);
+        if ahead - distance < 5.0 {
+            return None;
+        }
+        let p0 = self.point_at(distance)?;
+        let p1 = self.point_at(ahead)?;
+        let cos = p0[1].to_radians().cos();
+        let dx = (p1[0] - p0[0]) * cos * METERS_PER_DEGREE;
+        let dy = (p1[1] - p0[1]) * METERS_PER_DEGREE;
+        if dx * dx + dy * dy < 1.0 {
+            return None;
+        }
+        Some(dx.atan2(dy))
+    }
+
     pub fn place(&self, points: &[[f64; 2]]) -> Vec<f64> {
         const PLACE_JUMP_COST: f64 = 0.02;
         let segments = self.coordinates.len().saturating_sub(1);
@@ -386,13 +434,25 @@ impl Network {
     pub fn new(today: NaiveDate, fresh_until: i64) -> anyhow::Result<Network> {
         let mut network = Network::default();
         let mut national_stops: HashMap<String, Vec<StopIndex>> = HashMap::new();
+        let mut heading_sums: Vec<(f64, f64, u32)> = Vec::new();
         for source in &SOURCES {
             if !Path::new(&source.gtfs_path()).exists() {
                 eprintln!("{}: no timetable", source.id);
                 continue;
             }
-            if let Err(error) = network.load(source, today, &mut national_stops) {
+            if let Err(error) =
+                network.load(source, today, &mut national_stops, &mut heading_sums)
+            {
                 eprintln!("loading {}: {error:#}", source.id);
+            }
+        }
+        for (i, &(sin_sum, cos_sum, count)) in heading_sums.iter().enumerate() {
+            if count > 0 {
+                let resultant = sin_sum.hypot(cos_sum) / count as f64;
+                if resultant >= 0.7 {
+                    let deg = sin_sum.atan2(cos_sum).to_degrees().rem_euclid(360.0).round() as u16;
+                    network.timetable.stops[i].heading = Some(deg % 360);
+                }
             }
         }
         let places = network.group_places();
@@ -435,6 +495,7 @@ impl Network {
         source: &Source,
         today: NaiveDate,
         national_stops: &mut HashMap<String, Vec<StopIndex>>,
+        heading_sums: &mut Vec<(f64, f64, u32)>,
     ) -> anyhow::Result<()> {
         let city = source.id;
         let mut archive = zip::ZipArchive::new(File::open(source.gtfs_path())?)?;
@@ -457,8 +518,14 @@ impl Network {
         }
 
         let candidates = &mut self.candidates;
-        self.timetable
-            .load(source, &mut archive, today, &self.shapes, national_stops, |trip| {
+        self.timetable.load(
+            source,
+            &mut archive,
+            today,
+            &self.shapes,
+            national_stops,
+            heading_sums,
+            |trip| {
                 let (Some(shape_id), Some(direction_id)) = (&trip.shape_id, trip.direction_id)
                 else {
                     return;
@@ -753,12 +820,12 @@ impl Network {
         lon: f64,
         lat: f64,
         previous: Option<&Located>,
-        is_train: bool,
+        mode: &str,
     ) -> Option<Located> {
-        let max_offset = if is_train {
-            TRAIN_MAX_OFFSET_METERS
-        } else {
-            MAX_OFFSET_METERS
+        let max_offset = match mode {
+            "train" => TRAIN_MAX_OFFSET_METERS,
+            "metro" => METRO_MAX_OFFSET_METERS,
+            _ => MAX_OFFSET_METERS,
         };
         let candidates = match trip_shape {
             Some(shape) => std::slice::from_ref(shape),
@@ -783,12 +850,7 @@ impl Network {
                 Some(window) => shape
                     .project(lon, lat, Some(window), previous_distance)
                     .filter(|(offset, _)| *offset <= max_offset)
-                    .or_else(|| {
-                        trip_shape
-                            .is_none()
-                            .then(|| shape.project(lon, lat, None, None))
-                            .flatten()
-                    }),
+                    .or_else(|| shape.project(lon, lat, None, None)),
                 None => shape.project(lon, lat, None, None),
             }) else {
                 continue;

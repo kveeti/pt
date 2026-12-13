@@ -74,6 +74,8 @@ export type MapEvent =
   | { readonly _tag: "TappedNothing" }
   | { readonly _tag: "ChangedVehicle"; readonly vehicle: SelectedVehicle | null }
   | { readonly _tag: "Focused" }
+  | { readonly _tag: "ChangedBearing"; readonly bearing: number }
+  | { readonly _tag: "StoppedFollowing" }
   | { readonly _tag: "ChangedArea"; readonly area: typeof Area.Type }
   | { readonly _tag: "ChangedStopPanel"; readonly panel: StopPanel }
   | { readonly _tag: "ChangedTripPanel"; readonly panel: TripPanel }
@@ -92,6 +94,7 @@ interface Vehicle {
   readonly acceleration: number | null
   readonly shape: string | null
   readonly distance: number | null
+  readonly stopDistance: number | null
   readonly isDoorOpen: boolean | null
   readonly isAtStop: boolean | null
 }
@@ -106,6 +109,7 @@ interface Stop {
   readonly platform?: string
   readonly mode?: Mode
   readonly isDetached?: boolean
+  readonly heading?: number
 }
 
 interface Place {
@@ -138,6 +142,7 @@ interface ServerStopPayload {
   readonly name: string
   readonly platform: string | null
   readonly code: string
+  readonly heading?: number | null
   readonly position: readonly [number, number]
   readonly place: string | null
   readonly stops: NonNullable<StopPanel["value"]>["stops"]
@@ -243,6 +248,7 @@ type StopPlacement = {
 type Placement = VehiclePlacement | StopPlacement
 
 const FORGET_AFTER_MS = 8000
+const TRAIN_FORGET_AFTER_MS = 90000
 const WIDE_FORGET_AFTER_MS = 20000
 const DETAIL_HOLD_MS = 3000
 const OVERVIEW_KIND = 0
@@ -278,12 +284,15 @@ const APPEAR_SCALE = 0.6
 const KMH_PER_METERS_PER_SECOND = 3.6
 const RESUME_AFTER_SECONDS = 0.5
 const OFFSCREEN_MARGIN = 0.25
-const LABEL_MIN_ZOOM = 13.5
+const LABEL_MIN_ZOOM = 13
 const FAINT_STOP_MIN_ZOOM = 12
-const STOP_MIN_ZOOM = 14
-const STOP_NAME_MIN_ZOOM = 14
-const GROUP_MIN_ZOOM = 13.5
-const FOCUS_MIN_ZOOM = 15
+const STOP_MIN_ZOOM = 13.5
+const STOP_NAME_MIN_ZOOM = 13.5
+const GROUP_MIN_ZOOM = 13
+const FOCUS_MIN_ZOOM_MOBILE = 15
+const FOCUS_MIN_ZOOM_WIDE = 14.5
+const PAIR_FRAME_MIN_METERS = 40
+const PAIR_FRAME_MAX_METERS = 4000
 const TOUCHPAD_GESTURE_GAP_MS = 400
 const TOUCHPAD_MAX_FIRST_DELTA = 50
 const PINCH_ZOOM_PER_DELTA = 0.02
@@ -439,21 +448,22 @@ const ARROW_LENGTH_RATIO = 0.5
 const ARROW_OVERLAP_PIXELS = 1
 
 const MODE_COLORS: Record<string, [number, number, number]> = {
-  bus: [0, 122, 201],
-  tram: [0, 152, 95],
+  bus: [111, 66, 193],
+  tram: [201, 42, 106],
   metro: [255, 99, 25],
-  train: [140, 71, 153],
-  ferry: [0, 185, 228]
+  train: [22, 155, 77],
+  ferry: [0, 139, 148]
 }
 const LIGHT_STOP_MODE_COLORS: Record<string, Color> = {
-  bus: [35, 146, 222],
-  tram: [34, 174, 121],
+  bus: [138, 99, 210],
+  tram: [214, 78, 132],
   metro: [248, 126, 68],
-  train: [166, 102, 178],
-  ferry: [42, 198, 234]
+  train: [48, 176, 102],
+  ferry: [38, 166, 174]
 }
 const OTHER_COLOR: [number, number, number] = [102, 102, 102]
 const ENDED_COLOR: [number, number, number] = [170, 170, 170]
+const OFF_LINE_OPACITY = 0.3
 const mixColor = (a: Color, b: Color, amount: number): Color => [
   Math.round(a[0] + (b[0] - a[0]) * amount),
   Math.round(a[1] + (b[1] - a[1]) * amount),
@@ -862,7 +872,12 @@ export const ShowVehicles = Mount.makeStream(
       selectedId: Schema.NullOr(Schema.String),
       isShowingArea: Schema.Boolean,
       focusId: Schema.NullOr(Schema.String),
+      focusContextId: Schema.NullOr(Schema.String),
+      isFittingRoute: Schema.Boolean,
+      isFollowing: Schema.Boolean,
+      resetNorthCount: Schema.Number,
       tripRoute: Schema.NullOr(Schema.Struct({ shape: Schema.String, mode: Schema.String })),
+      routeLine: Schema.NullOr(Schema.Struct({ route: Schema.String, mode: Schema.String })),
       routeStopIds: Schema.Array(Schema.String),
       passedStopIds: Schema.Array(Schema.String),
       panel: Schema.NullOr(Schema.Struct({
@@ -878,11 +893,38 @@ export const ShowVehicles = Mount.makeStream(
   },
   (node: HTMLElement, args, changes) =>
     Stream.callback<MapEvent>(Effect.fnUntraced(function*(queue) {
+      const styleUrl = `https://tiles.openfreemap.org/styles/${MAP_STYLE}`
+      let initialLightColors: Record<string, Record<string, unknown>> | null = null
+      let initialStyle: string | maplibregl.StyleSpecification = styleUrl
+      if (MAP_STYLE === "positron") {
+        const fetched = yield* Effect.tryPromise(() =>
+          fetch(styleUrl).then((r) => (r.ok ? (r.json() as Promise<maplibregl.StyleSpecification>) : Promise.reject()))
+        ).pipe(Effect.option)
+        if (fetched._tag === "Some" && Array.isArray(fetched.value.layers)) {
+          const spec = fetched.value
+          const savedLight: Record<string, Record<string, unknown>> = {}
+          for (const layer of spec.layers) {
+            if (layer.id === "highway_minor" && "paint" in layer && layer.paint !== undefined) {
+              ;(layer.paint as Record<string, unknown>)["line-color"] = "hsl(0, 0%, 80%)"
+            }
+            const darkPaint = DARK_MAP_COLORS[layer.id]
+            if (darkPaint !== undefined) {
+              const paint = ((layer as { paint?: Record<string, unknown> }).paint ??= {})
+              savedLight[layer.id] = Object.fromEntries(Object.keys(darkPaint).map((k) => [k, paint[k]]))
+              if (darkScheme.matches) {
+                for (const [k, v] of Object.entries(darkPaint)) paint[k] = v
+              }
+            }
+          }
+          initialLightColors = savedLight
+          initialStyle = spec
+        }
+      }
       const map = yield* Effect.acquireRelease(
         Effect.sync(() =>
           new maplibregl.Map({
             container: node,
-            style: `https://tiles.openfreemap.org/styles/${MAP_STYLE}`,
+            style: initialStyle,
             center: [25.47, 65.01],
             zoom: 11,
             maxPitch: 0,
@@ -931,12 +973,14 @@ export const ShowVehicles = Mount.makeStream(
           }
         }
         if (map.getLayer("highway_minor") !== undefined) {
-          map.setPaintProperty("highway_minor", "line-color", "hsl(0, 0%, 80%)")
+          if (initialLightColors === null) {
+            map.setPaintProperty("highway_minor", "line-color", "hsl(0, 0%, 80%)")
+          }
           map.setPaintProperty("highway_minor", "line-width", ["interpolate", ["exponential", 1.55], ["zoom"], 13, 0.8, 15, 2, 20, 20])
         }
       }
 
-      const lightMapColors = Object.fromEntries(
+      const lightMapColors = initialLightColors ?? Object.fromEntries(
         Object.entries(MAP_STYLE === "positron" ? DARK_MAP_COLORS : {})
           .filter(([id]) => map.getLayer(id) !== undefined)
           .map(([id, paint]) => [
@@ -949,8 +993,9 @@ export const ShowVehicles = Mount.makeStream(
           if (map.getLayer(id) === undefined) continue
           for (const [property, value] of Object.entries(paint)) map.setPaintProperty(id, property, value)
         }
+        if (map.getLayer("selected-route-casing")) map.setPaintProperty("selected-route-casing", "line-color", darkScheme.matches ? DARK_CASING : "white")
       }
-      showScheme()
+      if (initialLightColors === null) showScheme()
       yield* Effect.acquireRelease(
         Effect.sync(() => darkScheme.addEventListener("change", showScheme)),
         () => Effect.sync(() => darkScheme.removeEventListener("change", showScheme))
@@ -999,8 +1044,10 @@ export const ShowVehicles = Mount.makeStream(
         if (isDone) return
         pinchFrame = requestAnimationFrame(stepPinch)
       }
+      let onUserCamera: (() => void) | null = null
       const handleWheel = (event: WheelEvent) => {
         if (event.ctrlKey) {
+          onUserCamera?.()
           event.preventDefault()
           event.stopPropagation()
           const bounds = node.getBoundingClientRect()
@@ -1027,6 +1074,7 @@ export const ShowVehicles = Mount.makeStream(
         }
         lastWheelAt = event.timeStamp
         if (!isTouchpad || isLines) return
+        onUserCamera?.()
         event.preventDefault()
         event.stopPropagation()
         isWheelPanning = true
@@ -1053,14 +1101,23 @@ export const ShowVehicles = Mount.makeStream(
 
       map.addSource("selected-route", { type: "geojson", data: { type: "FeatureCollection", features: [] } })
       map.addLayer({
+        id: "selected-route-casing",
+        type: "line",
+        source: "selected-route",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": darkScheme.matches ? DARK_CASING : "white",
+          "line-width": 10
+        }
+      })
+      map.addLayer({
         id: "selected-route",
         type: "line",
         source: "selected-route",
         layout: { "line-join": "round", "line-cap": "round" },
         paint: {
-          "line-color": "#505050",
-          "line-width": 4,
-          "line-opacity": 0.7
+          "line-color": ["get", "color"],
+          "line-width": 6
         }
       })
       map.addSource("debug-tiles", { type: "geojson", data: { type: "FeatureCollection", features: [] } })
@@ -1107,8 +1164,38 @@ export const ShowVehicles = Mount.makeStream(
       )
       let renderFrame: ((now: number, fromMapRender: boolean) => void) | null = null
       let lastMapRenderAt = 0
-      map.on("movestart", () => {
+      let reportedBearing = 0
+      let followLocked = false
+      let followTargetZoom: number | null = null
+      const focusMinZoom = () => (mapWidth >= WIDE_MIN_WIDTH ? FOCUS_MIN_ZOOM_WIDE : FOCUS_MIN_ZOOM_MOBILE)
+      const metersBetweenPoints = (a: readonly [number, number], b: readonly [number, number]) => {
+        const cos = Math.cos(((a[1] + b[1]) * 0.5) * Math.PI / 180)
+        return Math.hypot((a[0] - b[0]) * cos, a[1] - b[1]) * METERS_PER_DEGREE
+      }
+      const stopFollowing = () => {
+        followLocked = false
+        followTargetZoom = null
+        if (filters.isFollowing) {
+          filters = { ...filters, isFollowing: false }
+          Queue.offerUnsafe(queue, { _tag: "StoppedFollowing" })
+        }
+      }
+      onUserCamera = stopFollowing
+      map.on("movestart", (event) => {
         lastMapRenderAt = performance.now()
+        if (event.originalEvent !== undefined) stopFollowing()
+      })
+      map.on("dragstart", stopFollowing)
+      map.on("zoomstart", (event) => {
+        if (event.originalEvent !== undefined) stopFollowing()
+      })
+      map.on("rotate", () => {
+        const raw = map.getBearing()
+        const snapped = Math.abs(raw) < 1 ? 0 : Math.round(raw / 2) * 2
+        if (snapped !== reportedBearing) {
+          reportedBearing = snapped
+          Queue.offerUnsafe(queue, { _tag: "ChangedBearing", bearing: snapped })
+        }
       })
       map.on("render", () => {
         const now = performance.now()
@@ -1476,9 +1563,19 @@ export const ShowVehicles = Mount.makeStream(
 
       const updateSpecialStops = () => {
         const selectedId = filters.selectedId
+        let hasSelectedPlaceMembers = false
+        if (selectedId !== null && selectedId.startsWith("place:") && !hubStops.has(selectedId)) {
+          for (const s of trackedStops.values()) {
+            if (s.place === selectedId) {
+              hasSelectedPlaceMembers = true
+              break
+            }
+          }
+        }
         specialStops = [...knownStopPositions].flatMap(([id, { name, position }]) => {
           const isSpecial = routeStops.has(id) || passedStops.has(id) || id === selectedId
-          if (!isSpecial || trackedStops.has(id) || hubStops.has(id) || id.startsWith("place:")) return []
+          if (!isSpecial || trackedStops.has(id) || hubStops.has(id)) return []
+          if (id.startsWith("place:") && (id !== selectedId || hasSelectedPlaceMembers)) return []
           return [trackStop({ id, name, code: "", lon: position[0], lat: position[1], place: id }, name, "")]
         })
         stopsVersion++
@@ -1601,6 +1698,7 @@ export const ShowVehicles = Mount.makeStream(
               name: value.name,
               platform: value.platform,
               code: value.code,
+              heading: value.heading,
               place: value.place,
               stops: value.stops,
               departures: value.departures
@@ -1872,6 +1970,18 @@ export const ShowVehicles = Mount.makeStream(
             watchLocation()
             moveToLocation()
           }
+          if (latest.resetNorthCount !== filters.resetNorthCount) {
+            map.resetNorth({ duration: 300 })
+          }
+          if (latest.isFollowing && !filters.isFollowing && latest.selectedId !== null) {
+            followLocked = false
+            const minZ = focusMinZoom()
+            followTargetZoom = map.getZoom() < minZ ? minZ : null
+            map.stop()
+          } else if (!latest.isFollowing) {
+            followLocked = false
+            followTargetZoom = null
+          }
           const isAreaChanging = latest.isShowingArea && (
             !filters.isShowingArea || latest.modes.join() !== filters.modes.join()
           )
@@ -2034,7 +2144,7 @@ export const ShowVehicles = Mount.makeStream(
           const kind = bytes[0]!
           if (kind !== DETAIL_KIND && kind !== OVERVIEW_KIND && kind !== WIDE_OVERVIEW_KIND) return
           const isDetail = kind === DETAIL_KIND
-          const stride = isDetail ? 33 : 24
+          const stride = isDetail ? 37 : 24
           const forgetAfterMs = kind === WIDE_OVERVIEW_KIND ? WIDE_FORGET_AFTER_MS : FORGET_AFTER_MS
           let offset = 1
           let recordCount = 0
@@ -2044,9 +2154,10 @@ export const ShowVehicles = Mount.makeStream(
             const info = vehicleInfos.get(number)
             if (isDetail) {
               if (info === undefined) {
-                offset += 33
+                offset += 37
                 continue
               }
+              const vehicleForgetMs = info.mode === "train" ? TRAIN_FORGET_AFTER_MS : forgetAfterMs
               recordCount++
               const flags = bytes[offset + 4]!
               const lat = view.getInt32(offset + 5, true) / 1e7
@@ -2056,7 +2167,8 @@ export const ShowVehicles = Mount.makeStream(
               const rawHeading = view.getFloat32(offset + 21, true)
               const rawAcceleration = view.getFloat32(offset + 25, true)
               const rawDistance = view.getFloat32(offset + 29, true)
-              offset += 33
+              const rawStopDistance = view.getFloat32(offset + 33, true)
+              offset += 37
               const vehicle: Vehicle = {
                 id: info.id,
                 mode: info.mode,
@@ -2070,6 +2182,7 @@ export const ShowVehicles = Mount.makeStream(
                 heading: Number.isNaN(rawHeading) ? null : rawHeading,
                 acceleration: Number.isNaN(rawAcceleration) ? null : rawAcceleration,
                 distance: Number.isNaN(rawDistance) ? null : rawDistance,
+                stopDistance: Number.isNaN(rawStopDistance) ? null : rawStopDistance,
                 isDoorOpen: flags & 1 ? (flags & 2) !== 0 : null,
                 isAtStop: flags & 4 ? (flags & 8) !== 0 : null
               }
@@ -2096,7 +2209,7 @@ export const ShowVehicles = Mount.makeStream(
                   ring: 0,
                   shown: 0,
                   seenAt: now,
-                  forgetAfterMs,
+                  forgetAfterMs: vehicleForgetMs,
                   offset: [0, 0],
                   bundleKey: "",
                   bundleIndex: 0,
@@ -2107,7 +2220,7 @@ export const ShowVehicles = Mount.makeStream(
               }
               tracked.vehicle = vehicle
               tracked.seenAt = now
-              tracked.forgetAfterMs = forgetAfterMs
+              tracked.forgetAfterMs = vehicleForgetMs
               tracked.detailAt = now
               if (time * 1000 > tracked.report.time) {
                 tracked.report = toReport(vehicle, tracked.report)
@@ -2118,6 +2231,7 @@ export const ShowVehicles = Mount.makeStream(
                 offset += 24
                 continue
               }
+              const vehicleForgetMs = info.mode === "train" ? TRAIN_FORGET_AFTER_MS : forgetAfterMs
               recordCount++
               const time = view.getUint32(offset + 12, true)
               const tracked = vehicles.get(info.id)
@@ -2128,7 +2242,7 @@ export const ShowVehicles = Mount.makeStream(
                 }
                 if (time * 1000 === tracked.report.time) {
                   tracked.seenAt = now
-                  tracked.forgetAfterMs = forgetAfterMs
+                  tracked.forgetAfterMs = vehicleForgetMs
                   offset += 24
                   continue
                 }
@@ -2151,6 +2265,7 @@ export const ShowVehicles = Mount.makeStream(
                 heading: null,
                 acceleration: null,
                 distance: Number.isNaN(rawDistance) ? null : rawDistance,
+                stopDistance: null,
                 isDoorOpen: null,
                 isAtStop: null
               }
@@ -2176,7 +2291,7 @@ export const ShowVehicles = Mount.makeStream(
                   ring: 0,
                   shown: 0,
                   seenAt: now,
-                  forgetAfterMs,
+                  forgetAfterMs: vehicleForgetMs,
                   offset: [0, 0],
                   bundleKey: "",
                   bundleIndex: 0,
@@ -2187,7 +2302,7 @@ export const ShowVehicles = Mount.makeStream(
               }
               tracked.vehicle = vehicle
               tracked.seenAt = now
-              tracked.forgetAfterMs = forgetAfterMs
+              tracked.forgetAfterMs = vehicleForgetMs
               if (time * 1000 > tracked.report.time) {
                 tracked.report = toReport(vehicle, tracked.report)
                 tracked.clockOffset = Math.min(tracked.clockOffset, now - tracked.report.time)
@@ -2269,6 +2384,7 @@ export const ShowVehicles = Mount.makeStream(
 
       // GPU batches: static batches stay resident on GPU across pans; dynamic batches upload 1 buffer each
       const faintBatch = createRectBatch(256)
+      const stopArrowBatch = createArrowBatch(128)
       const stopDotBatch = createRectBatch(128)
       const stopRectBatch = createRectBatch(256)
       const stopCodeBatch = createTextBatch(256)
@@ -2412,6 +2528,7 @@ export const ShowVehicles = Mount.makeStream(
             if (
               zoom < REGIONAL_OVERVIEW_MAX_ZOOM &&
               !wasActiveStopSlide &&
+              !filters.isFollowing &&
               shownLocation === null &&
               (filters.focusId === null || filters.focusId === focusedId)
             ) {
@@ -2427,22 +2544,47 @@ export const ShowVehicles = Mount.makeStream(
           const isResuming = frameSeconds > RESUME_AFTER_SECONDS
           previousFrame = now
 
+          const resolvePoint = (id: string): [number, number] | null => {
+            const v = vehicles.get(id)
+            if (v !== undefined) return [v.motion.lon, v.motion.lat]
+            const known = knownStopPositions.get(id)?.position
+            if (known !== undefined) return [known[0], known[1]]
+            const stop = trackedStops.get(id)?.stop ?? hubStops.get(id)?.stop
+            return stop === undefined ? null : [stop.lon, stop.lat]
+          }
+
           if (filters.focusId === null) {
             focusedId = null
           } else if (filters.focusId !== focusedId) {
-            const focusedVehicle = vehicles.get(filters.focusId)
-            const knownStop = knownStopPositions.get(filters.focusId)?.position
-            const trackedStop = trackedStops.get(filters.focusId)?.stop ?? hubStops.get(filters.focusId)?.stop
-            const focusedStop = knownStop ?? (trackedStop === undefined ? undefined : [trackedStop.lon, trackedStop.lat] as const)
-            const center: [number, number] | null = focusedVehicle !== undefined
-              ? [focusedVehicle.report.lon, focusedVehicle.report.lat]
-              : focusedStop !== undefined
-              ? [focusedStop[0], focusedStop[1]]
-              : null
+            const center = resolvePoint(filters.focusId)
             if (center !== null) {
               focusedId = filters.focusId
               Queue.offerUnsafe(queue, { _tag: "Focused" })
-              map.easeTo({ center, zoom: Math.max(zoom, FOCUS_MIN_ZOOM) })
+              const context = filters.focusContextId !== null && filters.focusContextId !== filters.focusId
+                ? resolvePoint(filters.focusContextId)
+                : null
+              const pairDist = context !== null ? metersBetweenPoints(center, context) : 0
+              if (context !== null && pairDist >= PAIR_FRAME_MIN_METERS && pairDist <= PAIR_FRAME_MAX_METERS) {
+                const isWide = mapWidth >= WIDE_MIN_WIDTH
+                map.fitBounds(
+                  [
+                    [Math.min(center[0], context[0]), Math.min(center[1], context[1])],
+                    [Math.max(center[0], context[0]), Math.max(center[1], context[1])]
+                  ],
+                  {
+                    padding: {
+                      top: 72,
+                      right: 56,
+                      bottom: isWide ? 72 : 56,
+                      left: isWide ? 404 : 56
+                    },
+                    maxZoom: Math.max(zoom, focusMinZoom()),
+                    duration: 500
+                  }
+                )
+              } else {
+                map.easeTo({ center, zoom: Math.max(zoom, focusMinZoom()) })
+              }
             }
           }
 
@@ -2525,7 +2667,8 @@ export const ShowVehicles = Mount.makeStream(
             }
 
             const { lon, lat, heading } = motion
-            const isPill = isShowingLabels || id === filters.selectedId
+            const isOnLine = filters.routeLine !== null && mode === filters.routeLine.mode && route === filters.routeLine.route
+            const isPill = route !== "" && (isShowingLabels || isOnLine || id === filters.selectedId)
             const wx = worldX(lon)
             const wy = worldY(lat)
 
@@ -2533,7 +2676,8 @@ export const ShowVehicles = Mount.makeStream(
               slideToZero(tracked, now, isResuming)
               const color = tracked.vehicle.status === "ended" ? ENDED_COLOR : MODE_COLORS[mode] ?? OTHER_COLOR
               const ringWidth = RING_WIDTH + (AT_STOP_RING_WIDTH - RING_WIDTH) * tracked.ring
-              const opacity = 1 - (1 - tracked.shown) ** 3
+              const isOffLine = filters.routeLine !== null && !isOnLine
+              const opacity = (1 - (1 - tracked.shown) ** 3) * (isOffLine ? OFF_LINE_OPACITY : 1)
               const r = MARKER_RADIUS * (APPEAR_SCALE + (1 - APPEAR_SCALE) * opacity)
               const ox = tracked.offset[0]
               const oy = tracked.offset[1]
@@ -2581,7 +2725,7 @@ export const ShowVehicles = Mount.makeStream(
               text: route,
               x: sx,
               y: sy,
-              halfWidth: Math.max(PILL_HALF_HEIGHT, textWidth(route) / 2 + PILL_PADDING_X),
+              halfWidth: route.length <= 1 ? PILL_HALF_HEIGHT : Math.max(PILL_HALF_HEIGHT, textWidth(route) / 2 + PILL_PADDING_X),
               halfHeight: PILL_HALF_HEIGHT
             })
           }
@@ -2592,26 +2736,78 @@ export const ShowVehicles = Mount.makeStream(
             selectedRoute = loadedShape(filters.tripRoute.shape)
             selectedColor = MODE_COLORS[filters.tripRoute.mode] ?? OTHER_COLOR
           }
+          if (filters.isFittingRoute) {
+            let minRouteLon = Infinity
+            let maxRouteLon = -Infinity
+            let minRouteLat = Infinity
+            let maxRouteLat = -Infinity
+            if (selectedRoute !== null && selectedRoute.coordinates.length >= 2) {
+              const coords = selectedRoute.coordinates
+              for (let i = 0; i < coords.length; i += 2) {
+                const lon = coords[i]!
+                const lat = coords[i + 1]!
+                if (lon < minRouteLon) minRouteLon = lon
+                if (lon > maxRouteLon) maxRouteLon = lon
+                if (lat < minRouteLat) minRouteLat = lat
+                if (lat > maxRouteLat) maxRouteLat = lat
+              }
+            } else if (routeStops.size > 0 || passedStops.size > 0) {
+              for (const id of routeStops) {
+                const pos = knownStopPositions.get(id)?.position
+                if (pos === undefined) continue
+                if (pos[0] < minRouteLon) minRouteLon = pos[0]
+                if (pos[0] > maxRouteLon) maxRouteLon = pos[0]
+                if (pos[1] < minRouteLat) minRouteLat = pos[1]
+                if (pos[1] > maxRouteLat) maxRouteLat = pos[1]
+              }
+              for (const id of passedStops) {
+                const pos = knownStopPositions.get(id)?.position
+                if (pos === undefined) continue
+                if (pos[0] < minRouteLon) minRouteLon = pos[0]
+                if (pos[0] > maxRouteLon) maxRouteLon = pos[0]
+                if (pos[1] < minRouteLat) minRouteLat = pos[1]
+                if (pos[1] > maxRouteLat) maxRouteLat = pos[1]
+              }
+            }
+            if (Number.isFinite(minRouteLon) && Number.isFinite(maxRouteLon)) {
+              filters = { ...filters, isFittingRoute: false }
+              const isWide = mapWidth >= WIDE_MIN_WIDTH
+              Queue.offerUnsafe(queue, { _tag: "Focused" })
+              map.fitBounds(
+                [
+                  [minRouteLon, minRouteLat],
+                  [maxRouteLon, maxRouteLat]
+                ],
+                {
+                  padding: {
+                    top: 56,
+                    right: 48,
+                    bottom: isWide ? 56 : 40,
+                    left: isWide ? 404 : 48
+                  },
+                  maxZoom: focusMinZoom(),
+                  duration: 500
+                }
+              )
+            }
+          }
           if (selectedRoute !== drawnRoute) {
             drawnRoute = selectedRoute
             routeColor = selectedColor
-            if (map.getLayer("selected-route")) {
-              map.setPaintProperty("selected-route", "line-color", `rgb(${routeColor.join(",")})`)
-            }
             map.getSource<GeoJSONSource>("selected-route")?.setData({
               type: "FeatureCollection",
               features: selectedRoute === null ? [] : [{
                 type: "Feature",
                 geometry: { type: "LineString", coordinates: shapeCoordinates(selectedRoute) },
-                properties: {}
+                properties: { color: `rgb(${routeColor.join(",")})` }
               }]
             })
           }
 
           const isShowingAllStops = zoom >= STOP_MIN_ZOOM
           const isShowingStopCodes = zoom >= STOP_NAME_MIN_ZOOM
-          const stopPaddingX = isShowingStopCodes ? STOP_PADDING_X : STOP_RADIUS
-          const stopHalfHeight = isShowingStopCodes ? STOP_FONT_SIZE / 2 + STOP_PADDING_Y : STOP_RADIUS
+          const stopPaddingX = STOP_PADDING_X
+          const stopHalfHeight = STOP_FONT_SIZE / 2 + STOP_PADDING_Y
           const isShowingFaintStops = !isShowingAllStops && zoom >= FAINT_STOP_MIN_ZOOM
           if (isShowingAllStops && !wasShowingAllStops) allStopsShownAt = now
           if (isShowingFaintStops && !wasShowingFaintStops) faintStopsShownAt = now
@@ -2661,8 +2857,10 @@ export const ShowVehicles = Mount.makeStream(
             ? tileKeys(west, south, east, north, STOP_TILE_ZOOM, 0)
             : []
           const isHubCollapsed = (placeId: string) =>
-            isShowingAllStops && hubStops.has(placeId) && zoom < (hubExpandZoom.get(placeId) ?? HUB_MIN_ZOOM)
-          const nextStopPlacementsKey = `${visibleStopTileKeys.join(",")}|${zoom}|${bearing}|${stopsVersion}|${isShowingAllStops}|${isShowingStopCodes}`
+            hubStops.has(placeId) &&
+            (isShowingAllStops || placeId === filters.selectedId) &&
+            zoom < (hubExpandZoom.get(placeId) ?? HUB_MIN_ZOOM)
+          const nextStopPlacementsKey = `${visibleStopTileKeys.join(",")}|${zoom}|${bearing}|${stopsVersion}|${isShowingAllStops}|${isShowingStopCodes}|${filters.selectedId ?? ""}`
           const isPlacementsRebuilt = nextStopPlacementsKey !== staticStopPlacementsKey
           if (isPlacementsRebuilt) {
             staticStopPlacementsKey = nextStopPlacementsKey
@@ -2675,12 +2873,14 @@ export const ShowVehicles = Mount.makeStream(
               if (seenStopIds.has(id)) return
               seenStopIds.add(id)
               const isHub = hubStops.has(id)
-              const isSpecial = routeStops.has(id) || passedStops.has(id) || id === filters.selectedId
+              const isSelectedStop = id === filters.selectedId || tracked.place === filters.selectedId
+              const isSpecial = routeStops.has(id) || passedStops.has(id) || isSelectedStop
               const isShown = isHub
                 ? isHubCollapsed(id)
                 : isSpecial || (isShowingAllStops && (tracked.stop.isDetached === true || !isHubCollapsed(tracked.place)))
               if (!isShown) return
-              const text = isShowingStopCodes ? tracked.platform : ""
+              const isDetailed = isShowingStopCodes || isSelectedStop
+              const text = isDetailed ? tracked.platform : ""
               const isDot = text === ""
               const multiModes = isHub ? hubModes.get(id) : undefined
               const dotHalfW = multiModes !== undefined
@@ -2705,7 +2905,11 @@ export const ShowVehicles = Mount.makeStream(
                 relY,
                 x: cam.centerScreenX + relX,
                 y: cam.centerScreenY + relY,
-                halfWidth: isDot ? dotHalfW : Math.max(stopHalfHeight, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + stopPaddingX),
+                halfWidth: isDot
+                  ? dotHalfW
+                  : text.length <= 1
+                  ? stopHalfHeight
+                  : Math.max(stopHalfHeight, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + stopPaddingX),
                 halfHeight: isDot ? dotHalfH : stopHalfHeight
               })
             }
@@ -2728,16 +2932,29 @@ export const ShowVehicles = Mount.makeStream(
                 if (s !== undefined) considerStop(s)
               }
               if (filters.selectedId !== null) {
-                const s = trackedStops.get(filters.selectedId)
-                if (s !== undefined) considerStop(s)
+                const h = hubStops.get(filters.selectedId)
+                if (h !== undefined) {
+                  considerStop(h)
+                } else {
+                  const s = trackedStops.get(filters.selectedId)
+                  if (s !== undefined) {
+                    considerStop(s)
+                  } else if (filters.selectedId.startsWith("place:")) {
+                    for (const member of trackedStops.values()) {
+                      if (member.place === filters.selectedId) considerStop(member)
+                    }
+                  }
+                }
               }
             }
           }
 
           const stopStyle = `${stopsVersion}|${routeColor[0]},${routeColor[1]},${routeColor[2]}|${isDark}|${renderer.atlasGeneration}`
           const nextStopRenderKey = `${nextStopPlacementsKey}|${stopStyle}`
-          const bundledStops = isShowingStopCodes ? stopPlacements : []
-          const stopDots = isShowingStopCodes ? [] : stopPlacements
+          const isPlacementDetailed = (p: StopPlacement) =>
+            isShowingStopCodes || p.item.stop.id === filters.selectedId || p.item.place === filters.selectedId
+          const bundledStops = isShowingStopCodes ? stopPlacements : stopPlacements.filter(isPlacementDetailed)
+          const stopDots = isShowingStopCodes ? [] : stopPlacements.filter((p) => !isPlacementDetailed(p))
 
           let hasActiveStopSlide = false
           if (isPlacementsRebuilt) {
@@ -2769,6 +2986,7 @@ export const ShowVehicles = Mount.makeStream(
           const nextStopHits: Array<StopHit> | null = needsStopRebuild ? [] : null
 
           if (needsStopRebuild) {
+            resetArrowBatch(stopArrowBatch, stopAnchorWx, stopAnchorWy)
             resetRectBatch(stopDotBatch, stopAnchorWx, stopAnchorWy)
             resetRectBatch(stopRectBatch, stopAnchorWx, stopAnchorWy)
             resetTextBatch(stopCodeBatch, stopAnchorWx, stopAnchorWy)
@@ -2931,6 +3149,30 @@ export const ShowVehicles = Mount.makeStream(
                 1
               )
             }
+            if (!isHub && (isShowingStopCodes || isSelected) && stop.heading !== undefined) {
+              const angle = (stop.heading - bearing) * Math.PI / 180
+              const eastDir = Math.sin(angle)
+              const northDir = Math.cos(angle)
+              const straight = Math.max(0, halfW - halfH)
+              const sideReach = Math.abs(northDir) > 1e-4 ? halfH / Math.abs(northDir) : Infinity
+              const reach = sideReach * Math.abs(eastDir) <= straight
+                ? sideReach
+                : straight * Math.abs(eastDir) + Math.sqrt(Math.max(0, halfH ** 2 - (straight * northDir) ** 2))
+              const arrowSize = placement.text === "" ? 4.2 : 4.8
+              pushArrow(
+                stopArrowBatch,
+                wx,
+                wy,
+                ox + eastDir * (reach - 1.2),
+                oy - northDir * (reach - 1.2),
+                angle,
+                arrowSize,
+                br,
+                bg,
+                bb,
+                0.9
+              )
+            }
             nextStopHits!.push({ id: stop.id, isLabel: false, wx, wy, ox, oy, halfW, halfH })
           }
 
@@ -2941,7 +3183,7 @@ export const ShowVehicles = Mount.makeStream(
               for (let pIdx = 0; pIdx < group.length; pIdx++) {
                 const p = group[pIdx]!
                 emitStopPlacement(p)
-                if (!isShowingStopCodes) continue
+                if (!isPlacementDetailed(p)) continue
                 const left = p.relX + p.item.offset[0] - p.halfWidth
                 const right = p.relX + p.item.offset[0] + p.halfWidth
                 const top = p.relY + p.item.offset[1] - p.halfHeight
@@ -2999,7 +3241,8 @@ export const ShowVehicles = Mount.makeStream(
               const wx = placement.wx
               const wy = placement.wy
               const color = tracked.vehicle.status === "ended" ? ENDED_COLOR : MODE_COLORS[tracked.vehicle.mode] ?? OTHER_COLOR
-              const opacity = 1 - (1 - tracked.shown) ** 3
+              const isOffLine = filters.routeLine !== null && (tracked.vehicle.mode !== filters.routeLine.mode || tracked.vehicle.route !== filters.routeLine.route)
+              const opacity = (1 - (1 - tracked.shown) ** 3) * (isOffLine ? OFF_LINE_OPACITY : 1)
               const ringWidth = RING_WIDTH + (AT_STOP_RING_WIDTH - RING_WIDTH) * tracked.ring
               const ox = tracked.offset[0]
               const oy = tracked.offset[1]
@@ -3158,6 +3401,7 @@ export const ShowVehicles = Mount.makeStream(
               nextStopHits!.push({ id: count > 1 ? placeId : stopId, isLabel: true, wx, wy, ox, oy, halfW: halfWidth, halfH: STOP_NAME_SIZE / 2 })
             }
             if (!hasPendingStopLabels) staticStopRenderKey = nextStopRenderKey
+            stopArrowBatch.version++
             stopDotBatch.version++
             stopRectBatch.version++
             stopCodeBatch.version++
@@ -3264,11 +3508,13 @@ export const ShowVehicles = Mount.makeStream(
 
           // Render all batches in exact visual stacking order
           renderer.beginFrame(cam)
+          const stopLayerOpacity = isShowingAllStops ? stopsOpacity : 1
           renderer.drawRects(faintBatch, cam, FAINT_STOP_OPACITY * faintStopsOpacity)
-          if (!atlasResetThisFrame) renderer.drawTexts(stopNameBatch, cam, stopsOpacity)
+          if (!atlasResetThisFrame) renderer.drawTexts(stopNameBatch, cam, stopLayerOpacity)
+          if (stopArrowBatch.count > 0 && stopLayerOpacity > 0.1) renderer.drawArrows(stopArrowBatch, cam)
           renderer.drawRects(stopDotBatch, cam, isShowingStopCodes ? stopsOpacity : 1)
-          renderer.drawRects(stopRectBatch, cam, stopsOpacity)
-          if (!atlasResetThisFrame) renderer.drawTexts(stopCodeBatch, cam, stopsOpacity)
+          renderer.drawRects(stopRectBatch, cam, stopLayerOpacity)
+          if (!atlasResetThisFrame) renderer.drawTexts(stopCodeBatch, cam, stopLayerOpacity)
           renderer.drawRects(locationAccuracyBatch, cam, 1)
           renderer.drawRects(selectedBatch, cam, 1)
           renderer.drawRects(circleBatch, cam, 1)
@@ -3282,6 +3528,37 @@ export const ShowVehicles = Mount.makeStream(
           const drawElapsed = performance.now() - drawStartedAt
           const drawBucket = bucketAt(now)
           if (drawElapsed > drawBucket.maxDrawMs) drawBucket.maxDrawMs = drawElapsed
+
+          if (filters.isFollowing && filters.selectedId !== null && !isGestureActive()) {
+            const followed = vehicles.get(filters.selectedId)
+            if (followed !== undefined) {
+              const c = map.getCenter()
+              const targetLon = followed.motion.lon
+              const targetLat = followed.motion.lat
+              const distM = metersBetweenPoints([c.lng, c.lat], [targetLon, targetLat])
+              if (!followLocked && distM < 0.5) followLocked = true
+              const alpha = followLocked || isResuming ? 1 : 1 - Math.exp(-Math.max(frameSeconds, 1 / 120) / 0.12)
+              const nextLon = followLocked ? targetLon : c.lng + (targetLon - c.lng) * alpha
+              const nextLat = followLocked ? targetLat : c.lat + (targetLat - c.lat) * alpha
+              let nextZoom: number | undefined
+              if (followTargetZoom !== null) {
+                const zDiff = followTargetZoom - zoom
+                if (Math.abs(zDiff) < 0.005 || isResuming) {
+                  nextZoom = followTargetZoom
+                  followTargetZoom = null
+                } else {
+                  nextZoom = zoom + zDiff * alpha
+                }
+              }
+              if (
+                nextZoom !== undefined ||
+                Math.abs(c.lng - nextLon) > 1e-8 ||
+                Math.abs(c.lat - nextLat) > 1e-8
+              ) {
+                map.jumpTo(nextZoom !== undefined ? { center: [nextLon, nextLat], zoom: nextZoom } : { center: [nextLon, nextLat] })
+              }
+            }
+          }
         }
 
         renderFrame = doRender

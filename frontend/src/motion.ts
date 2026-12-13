@@ -12,6 +12,7 @@ export interface Sample {
   readonly acceleration: number | null
   readonly shape: string | null
   readonly distance: number | null
+  readonly stopDistance?: number | null
   readonly isDoorOpen: boolean | null
   readonly isAtStop: boolean | null
 }
@@ -25,6 +26,7 @@ export interface Report {
   readonly latPerMs: number
   readonly shape: string | null
   readonly distance: number | null
+  readonly stopDistance: number | null
   readonly speed: number
   readonly acceleration: number
   readonly maxPredictMs: number
@@ -68,6 +70,8 @@ const SNAP_METERS = 150
 const SNAP_SECONDS = 10
 const MIN_ACCELERATION = -3
 const MAX_ACCELERATION = 2
+const APPROACH_BRAKE_MIN_DECEL = 0.35
+const APPROACH_STOP_TOLERANCE_METERS = 20
 const METERS_PER_DEGREE = 111_320
 const STOPPED_SPEED = 0.5
 const HOLD_METERS = 8
@@ -100,6 +104,9 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
   const sampleAcceleration = sample.acceleration !== null && Number.isFinite(sample.acceleration) ? sample.acceleration : null
   const isDoorOpen = sample.isDoorOpen ?? false
   const isAtStop = sample.isAtStop ?? false
+  const stopDistance = sample.stopDistance !== null && sample.stopDistance !== undefined && Number.isFinite(sample.stopDistance)
+    ? sample.stopDistance
+    : null
   const isRepeat = previous !== undefined &&
     lon === previous.lon &&
     lat === previous.lat &&
@@ -107,7 +114,7 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     distance === previous.distance &&
     (speed === null || Math.abs(speed - previous.speed) < 0.05) &&
     (heading === null || previous.speed < STOPPED_SPEED)
-  if (isRepeat) return { ...previous, isDoorOpen, isAtStop }
+  if (isRepeat) return { ...previous, isDoorOpen, isAtStop, stopDistance }
 
   const isSameShape = previous !== undefined && shape !== null && previous.shape === shape
   const sentAt = sample.time * 1000
@@ -163,6 +170,7 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     latPerMs,
     shape,
     distance,
+    stopDistance,
     speed: metersPerSecond,
     acceleration,
     maxPredictMs: Math.max(0, sentAt - time) + (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS))),
@@ -256,17 +264,33 @@ export const step = (motion: Motion, report: Report, shape: Shape | null, plan: 
     motion.heldDistance = null
   }
 
-  const { acceleration } = report
   const { coordinates, distances } = shape
   const last = distances.length - 1
   const length = distances[last]!
+  let effectiveAccel = report.acceleration
+  let maxTarget = length
+  if (report.stopDistance !== null && report.distance <= report.stopDistance + APPROACH_STOP_TOLERANCE_METERS) {
+    const stopLimit = Math.min(length, Math.max(0, report.stopDistance))
+    maxTarget = stopLimit
+    const remaining = Math.max(0, stopLimit - report.distance)
+    if (plan.kind !== "stopped" && report.speed > STOPPED_SPEED) {
+      if (remaining <= 1) {
+        effectiveAccel = MIN_ACCELERATION
+      } else {
+        const brakeDecel = (report.speed * report.speed) / (2 * remaining)
+        if (brakeDecel >= APPROACH_BRAKE_MIN_DECEL) {
+          effectiveAccel = Math.min(effectiveAccel, -Math.min(-MIN_ACCELERATION, brakeDecel))
+        }
+      }
+    }
+  }
   const unclampedTarget = plan.kind === "stopped"
     ? motion.heldDistance ?? report.distance
-    : report.distance + travelledMeters(report.speed, acceleration, seconds)
-  const target = Math.min(length, Math.max(0, unclampedTarget))
-  const atBoundary = unclampedTarget >= length || unclampedTarget <= 0
+    : report.distance + travelledMeters(report.speed, effectiveAccel, seconds)
+  const target = Math.min(maxTarget, Math.max(0, unclampedTarget))
+  const atBoundary = unclampedTarget >= maxTarget || unclampedTarget <= 0
   const expectedSpeed = isPredicting && plan.kind !== "stopped" && !atBoundary
-    ? Math.max(0, report.speed + acceleration * seconds)
+    ? Math.max(0, report.speed + effectiveAccel * seconds)
     : 0
 
   const isFarOff = !Number.isFinite(motion.distance) ||

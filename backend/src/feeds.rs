@@ -187,6 +187,9 @@ pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
         return None;
     }
     let city = parts.get(3)?.to_lowercase();
+    if city == "digitraffic" {
+        return None;
+    }
     let mode = match *parts.get(6)? {
         "" => "bus".to_string(),
         "RAIL" => "train".to_string(),
