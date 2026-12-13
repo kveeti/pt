@@ -32,7 +32,8 @@ const AppMessage = UiSchema.TaggedEnum({
   ClickedLocate: {},
   ClickedDebug: {},
   ClickedDebugTiles: {},
-  ClickedDebugReset: {}
+  ClickedDebugReset: {},
+  ClickedDebugJump: { place: Schema.String }
 })
 
 const baseRouteKey = (route: AppRoute) =>
@@ -84,6 +85,7 @@ export const App = Html.component({
     isDebugOpen: Schema.Boolean,
     isShowingDebugTiles: Schema.Boolean,
     debugResetCount: Schema.Number,
+    debugJump: Schema.NullOr(Schema.Struct({ place: Schema.String, count: Schema.Number })),
     debug: Schema.NullOr(DebugStats)
   }),
   message: AppMessage
@@ -106,6 +108,7 @@ export const App = Html.component({
     isDebugOpen: false,
     isShowingDebugTiles: false,
     debugResetCount: 0,
+    debugJump: null,
     debug: null
   }),
   update: {
@@ -153,7 +156,8 @@ export const App = Html.component({
     ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1, isFollowing: false }),
     ClickedDebug: ($) => $.evolve({ isDebugOpen: (isOpen) => !isOpen }),
     ClickedDebugTiles: ($) => $.evolve({ isShowingDebugTiles: (isShowing) => !isShowing }),
-    ClickedDebugReset: ($) => $.evolve({ debugResetCount: (count) => count + 1 })
+    ClickedDebugReset: ($) => $.evolve({ debugResetCount: (count) => count + 1 }),
+    ClickedDebugJump: ($, { place }) => $.evolve({ debugJump: (jump) => ({ place, count: (jump?.count ?? 0) + 1 }) })
   },
   subscriptions: ({ model }) => [
     Router.subscription(AppRoute, model.route, (route, location) => AppMessage.ChangedRoute({ route, isHistory: location.action === "pop" }))
@@ -189,6 +193,7 @@ export const App = Html.component({
           isDebugOpen: model.isDebugOpen,
           isShowingDebugTiles: model.isShowingDebugTiles,
           debugResetCount: model.debugResetCount,
+          debugJump: model.debugJump,
           panel
         }).pipe(
           Mount.map((event) => {
@@ -226,7 +231,8 @@ export const App = Html.component({
         stats: model.debug,
         onToggle: AppMessage.ClickedDebug(),
         onToggleTiles: AppMessage.ClickedDebugTiles(),
-        onReset: AppMessage.ClickedDebugReset()
+        onReset: AppMessage.ClickedDebugReset(),
+        onJump: (place: string) => AppMessage.ClickedDebugJump({ place })
       }),
       h.button
         .class(model.isFiltersOpen || Math.abs(model.mapBearing) < 1 ? "compass is-hidden" : "compass")

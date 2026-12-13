@@ -1,7 +1,7 @@
 import { Component, Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import { Effect, Schema, Stream } from "effect"
-import type { DebugStats } from "./VehicleMap.ts"
+import { DEBUG_FINLAND, DEBUG_PLACES, type DebugStats } from "./VehicleMap.ts"
 
 const formatBytes = (bytes: number) => {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
@@ -231,6 +231,7 @@ export const DebugPanel = <M>(
     readonly onToggle: M
     readonly onToggleTiles: M
     readonly onReset: M
+    readonly onJump: (place: string) => M
   }
 ) => {
   if (!options.isOpen) {
@@ -295,6 +296,15 @@ export const DebugPanel = <M>(
           h.div.class("debug-meta").children(
             h.span.children(`z${stats.zoom.toFixed(1)} · ${stats.lat.toFixed(3)}, ${stats.lon.toFixed(3)}`),
             h.span.class("debug-tier").children(tierLabel)
+          ),
+          h.div.class("debug-places").children(
+            ...[DEBUG_FINLAND, ...Object.keys(DEBUG_PLACES)].map((place) =>
+              h.button
+                .class("debug-pill")
+                .attrs({ type: "button" })
+                .on("click", options.onJump(place))
+                .children(place)
+            )
           ),
           h.div.class("debug-section").onMount(FpsGraph({ resetCount: options.resetCount })).children(
             h.div.class("debug-section-title").children(

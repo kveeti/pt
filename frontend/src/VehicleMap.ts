@@ -69,6 +69,20 @@ export const DebugStats = Schema.Struct({
 })
 export type DebugStats = typeof DebugStats.Type
 
+export const DEBUG_PLACES: Record<string, readonly [number, number]> = {
+  Helsinki: [24.941, 60.170],
+  Oulu: [25.472, 65.012],
+  Vaasa: [21.616, 63.096],
+  Turku: [22.267, 60.451],
+  Tampere: [23.761, 61.498],
+  Jyväskylä: [25.747, 62.242],
+  Lahti: [25.661, 60.983],
+  Lappeenranta: [28.187, 61.058]
+}
+export const DEBUG_FINLAND = "Finland"
+const DEBUG_PLACE_ZOOM = 12
+const FINLAND_BOUNDS: [[number, number], [number, number]] = [[19.5, 59.7], [31.6, 70.1]]
+
 export type MapEvent =
   | { readonly _tag: "TappedStop"; readonly id: string }
   | { readonly _tag: "TappedVehicle"; readonly id: string }
@@ -897,7 +911,8 @@ export const ShowVehicles = Mount.makeStream(
       locateCount: Schema.Number,
       isDebugOpen: Schema.Boolean,
       isShowingDebugTiles: Schema.Boolean,
-      debugResetCount: Schema.Number
+      debugResetCount: Schema.Number,
+      debugJump: Schema.NullOr(Schema.Struct({ place: Schema.String, count: Schema.Number }))
     }
   },
   (node: HTMLElement, args, changes) =>
@@ -2002,8 +2017,17 @@ export const ShowVehicles = Mount.makeStream(
           const isDebugChanging = latest.isDebugOpen !== filters.isDebugOpen ||
             latest.isShowingDebugTiles !== filters.isShowingDebugTiles
           const isDebugReset = latest.debugResetCount !== filters.debugResetCount
+          const debugJump = latest.debugJump !== null && latest.debugJump.count !== filters.debugJump?.count
+            ? latest.debugJump.place
+            : null
           filters = latest
           if (isDebugReset) resetDebugStats()
+          if (debugJump === DEBUG_FINLAND) {
+            map.fitBounds(FINLAND_BOUNDS, { duration: 0 })
+          } else if (debugJump !== null) {
+            const center = DEBUG_PLACES[debugJump]
+            if (center !== undefined) map.jumpTo({ center: [center[0], center[1]], zoom: DEBUG_PLACE_ZOOM })
+          }
           if (isAreaChanging && (areaForSheet === null || !isGestureActive())) areaForSheet = currentArea()
           if (isAreaChanging || isPanelChanging || isFocusChanging || isAreaVisibilityChanging) updateWanted()
           if (isDebugChanging) updateDebugTiles()

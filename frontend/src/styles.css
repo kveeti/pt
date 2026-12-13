@@ -1041,6 +1041,12 @@ a.route-badge {
   gap: 4px;
 }
 
+.debug-places {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
 .debug-pill {
   height: 22px;
   padding: 0 8px;
