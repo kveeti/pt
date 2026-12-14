@@ -19,6 +19,8 @@ export default defineConfig({
         icons: []
       },
       workbox: {
+        skipWaiting: true,
+        clientsClaim: true,
         maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         globPatterns: ["**/*.{js,html,css,ico,png,svg,woff,woff2}"],
         navigateFallbackDenylist: [/^\/api\//]
