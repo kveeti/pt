@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,12 +11,14 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use wtransport::error::SendDatagramError;
 use wtransport::{Connection, RecvStream, SendStream};
 
+use crate::alerts::{Alerts, FeedAlert};
 use crate::feeds::{Vehicle, VehicleStopStatus};
 use crate::gtfs::{Located, Network};
 use crate::realtime::{self, TripDescriptor, TripUpdate};
 use crate::tiles;
 use crate::timetable::{
-    AreaPayload, LiveTrip, MAX_AREA_RADIUS_METERS, Mode, StopPayload, TripIndex, TripPayload,
+    AreaPayload, LiveTrip, MAX_AREA_RADIUS_METERS, Mode, StopIndex, StopPayload, TripIndex,
+    TripPayload,
 };
 use crate::tracker::{Observation, StopEvent, StopEventKind, TrackedTrip};
 use crate::trains::{self, Train, TrainLocation};
@@ -26,6 +28,7 @@ const TRIP_TICKS: u64 = 10;
 const REGIONAL_OVERVIEW_TICKS: u64 = 25;
 const WIDE_OVERVIEW_TICKS: u64 = 80;
 const FORGET_TICKS: u64 = 600;
+const ALERT_CHECK_TICKS: u64 = 100;
 const TILE_ZOOM: u8 = 10;
 const TRIP_TILE_ZOOM: u8 = 12;
 const REGIONAL_OVERVIEW_ZOOM: u8 = 8;
@@ -81,6 +84,10 @@ pub enum Input {
         city: &'static str,
         updates: Vec<TripUpdate>,
     },
+    Alerts {
+        city: &'static str,
+        alerts: Vec<FeedAlert>,
+    },
     TrainUpdate(Train),
     TrainSnapshot(Vec<Train>),
     TrainLocation(TrainLocation),
@@ -111,6 +118,7 @@ struct PanelSnapshot {
     tile_versions: HashMap<(u32, u32), u64>,
     trip_versions: HashMap<TripIndex, u64>,
     vehicle_trips: HashMap<String, TripIndex>,
+    alerts: Arc<Alerts>,
 }
 
 pub struct Joined {
@@ -299,6 +307,8 @@ struct Live {
     panel_dirty_trips: HashSet<TripIndex>,
     trip_tiles_cache: HashMap<TripIndex, Vec<(u32, u32)>>,
     panel_snapshot: Arc<PanelSnapshot>,
+    feed_alerts: BTreeMap<&'static str, Vec<FeedAlert>>,
+    alerts: Arc<Alerts>,
     tick: u64,
     sender: broadcast::Sender<Arc<Tick>>,
 }
@@ -711,6 +721,20 @@ impl Live {
         self.panel_dirty_trips.insert(trip);
     }
 
+    fn update_alerts(&mut self, city: &'static str, alerts: Vec<FeedAlert>) {
+        if self.feed_alerts.get(city) == Some(&alerts) {
+            return;
+        }
+        self.feed_alerts.insert(city, alerts);
+        self.rebuild_alerts();
+    }
+
+    fn rebuild_alerts(&mut self) {
+        let now = Utc::now().timestamp();
+        self.alerts = Arc::new(Alerts::new(&self.feed_alerts, &self.network.timetable, now));
+        self.panel_reset_dirty = true;
+    }
+
     fn update_trips(&mut self, city: &str, updates: Vec<TripUpdate>) {
         let now = Utc::now().timestamp();
         for update in updates {
@@ -757,6 +781,7 @@ impl Live {
 
     fn reset(&mut self, network: Arc<Network>) {
         self.network = network;
+        self.rebuild_alerts();
         self.tracked.clear();
         self.panel_dirty_trips.clear();
         self.metro_trips.clear();
@@ -792,6 +817,7 @@ impl Live {
         }
         self.panel_snapshot = Arc::new(PanelSnapshot {
             network: self.network.clone(),
+            alerts: self.alerts.clone(),
             ..PanelSnapshot::default()
         });
     }
@@ -917,6 +943,7 @@ impl Live {
             tile_versions,
             trip_versions,
             vehicle_trips,
+            alerts: self.alerts.clone(),
         })
     }
 
@@ -985,6 +1012,7 @@ impl Live {
             tile_versions,
             trip_versions,
             vehicle_trips,
+            alerts: self.alerts.clone(),
         }))
     }
 
@@ -1003,6 +1031,9 @@ impl Live {
         });
         if self.vehicles.len() != before_count {
             self.infos_dirty = true;
+        }
+        if self.tick % ALERT_CHECK_TICKS == 0 && self.alerts.is_outdated(Utc::now().timestamp()) {
+            self.rebuild_alerts();
         }
         if self.tick % FORGET_TICKS == 0 {
             let cutoff = Utc::now().timestamp() - TRIP_KEEP_SECONDS;
@@ -1195,6 +1226,7 @@ fn area_z12_tiles(lon: f64, lat: f64, radius: f64) -> ((u32, u32), (u32, u32)) {
 fn panel_watch_key(panel: &WantedPanel, snapshot: &PanelSnapshot, now: i64) -> u64 {
     let mut hasher = DefaultHasher::new();
     (Arc::as_ptr(&snapshot.network) as usize).hash(&mut hasher);
+    (Arc::as_ptr(&snapshot.alerts) as usize).hash(&mut hasher);
     match panel {
         WantedPanel::Area {
             lon,
@@ -1265,35 +1297,47 @@ fn render_panel(
                 timetable.area_panel(*lon, *lat, *radius, modes, &snapshot.live_trips, now);
             PanelContent::Area { lines }
         }
-        WantedPanel::Stop { id, key } => PanelContent::Stop {
-            key: key.clone(),
-            value: timetable.stop_panel(id, &snapshot.live_trips, now),
-        },
-        WantedPanel::Trip { id, key } => {
-            let value = timetable
-                .trip_index(id)
-                .map(|trip_idx| timetable.trip_panel(trip_idx, &snapshot.live_trips, now));
-            PanelContent::Trip {
+        WantedPanel::Stop { id, key } => {
+            let value = timetable.stop_panel(id, &snapshot.live_trips, now).map(|mut value| {
+                value.alerts = snapshot.alerts.matching(None, &timetable.panel_stops(id));
+                value
+            });
+            PanelContent::Stop {
                 key: key.clone(),
                 value,
             }
         }
-        WantedPanel::Vehicle { id, key } => {
-            let value = snapshot
+        WantedPanel::Trip { id, key } => PanelContent::Trip {
+            key: key.clone(),
+            value: timetable.trip_index(id).map(|trip| trip_panel(snapshot, trip, now)),
+        },
+        WantedPanel::Vehicle { id, key } => PanelContent::Trip {
+            key: key.clone(),
+            value: snapshot
                 .vehicle_trips
                 .get(id)
-                .map(|&trip_idx| timetable.trip_panel(trip_idx, &snapshot.live_trips, now));
-            PanelContent::Trip {
-                key: key.clone(),
-                value,
-            }
-        }
+                .map(|&trip| trip_panel(snapshot, trip, now)),
+        },
     };
     let content_json = serde_json::to_string(&content).unwrap();
     let hash = hash_bytes(content_json.as_bytes());
     let now_ms = now * 1000;
     let line = format!("{{\"panel\":{content_json},\"now\":{now_ms}}}\n");
     (hash, line)
+}
+
+fn trip_panel(snapshot: &PanelSnapshot, trip: TripIndex, now: i64) -> TripPayload {
+    let timetable = &snapshot.network.timetable;
+    let mut payload = timetable.trip_panel(trip, &snapshot.live_trips, now);
+    let stops: Vec<StopIndex> = timetable
+        .stop_times(trip)
+        .iter()
+        .map(|stop_time| stop_time.stop())
+        .collect();
+    payload.alerts = snapshot
+        .alerts
+        .matching(Some(timetable.trip_route_id(trip)), &stops);
+    payload
 }
 
 async fn serve_shape_batch(
@@ -1378,6 +1422,18 @@ async fn read_bounded_line(
         buf.extend_from_slice(available);
         reader.consume(len);
     }
+}
+
+async fn send_changed_alerts(
+    stream: &mut SendStream,
+    sent: &mut Arc<Alerts>,
+    alerts: &Arc<Alerts>,
+) -> anyhow::Result<()> {
+    if !Arc::ptr_eq(sent, alerts) {
+        *sent = alerts.clone();
+        write_control_line(stream, alerts.line.as_bytes()).await?;
+    }
+    Ok(())
 }
 
 async fn write_control_line(stream: &mut SendStream, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1504,6 +1560,8 @@ pub async fn run(
         panel_reset_dirty: false,
         panel_dirty_trips: HashSet::new(),
         trip_tiles_cache: HashMap::new(),
+        feed_alerts: BTreeMap::new(),
+        alerts: initial_panel.alerts.clone(),
         panel_snapshot: initial_panel,
         tick: 0,
         sender: broadcast::channel(QUEUED_TICKS).0,
@@ -1535,6 +1593,7 @@ pub async fn run(
                     infer_skipped,
                 }) => live.record_stop_event(city, trip, stop_id, kind, time, infer_skipped),
                 Some(Input::TripUpdates { city, updates }) => live.update_trips(city, updates),
+                Some(Input::Alerts { city, alerts }) => live.update_alerts(city, alerts),
                 Some(Input::TrainUpdate(train)) => live.update_train(train),
                 Some(Input::TrainSnapshot(trains)) => {
                     for train in trains {
@@ -1602,6 +1661,8 @@ pub async fn serve(
     let mut last_panel_watch: Option<u64> = None;
     let mut last_panel_hash: Option<u64> = None;
     let mut tick_count: u64 = 0;
+    let mut sent_alerts = panel_snapshot.alerts.clone();
+    write_control_line(&mut stream, sent_alerts.line.as_bytes()).await?;
 
     loop {
         tokio::select! {
@@ -1739,6 +1800,7 @@ pub async fn serve(
                             joined.wide_overview,
                             joined.vehicle_metas,
                         );
+                        send_changed_alerts(&mut stream, &mut sent_alerts, &panel_snapshot.alerts).await?;
                         if let Some(panel) = &wanted.panel {
                             let now = Utc::now().timestamp();
                             let watch = panel_watch_key(panel, &panel_snapshot, now);
@@ -1835,6 +1897,7 @@ pub async fn serve(
                 }
 
                 panel_snapshot = tick.panel_snapshot.clone();
+                send_changed_alerts(&mut stream, &mut sent_alerts, &panel_snapshot.alerts).await?;
                 regional_overview = tick.regional_overview.clone();
                 wide_overview = tick.wide_overview.clone();
                 vehicle_metas = tick.vehicle_metas.clone();

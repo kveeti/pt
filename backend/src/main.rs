@@ -1,3 +1,4 @@
+mod alerts;
 mod feeds;
 mod gtfs;
 mod http;
@@ -211,9 +212,39 @@ async fn main() -> anyhow::Result<()> {
         "tampere",
         "https://gtfsrt.blob.core.windows.net/tampere/tripupdate",
         Duration::from_secs(5),
+        None,
+        realtime::trip_updates,
         client.clone(),
         inputs.clone(),
     ));
+    for &(city, url) in alerts::FEEDS {
+        tokio::spawn(realtime::poll(
+            city,
+            url,
+            alerts::EVERY,
+            None,
+            alerts::to_input,
+            client.clone(),
+            inputs.clone(),
+        ));
+    }
+    match (std::env::var("WALTTI_ID"), std::env::var("WALTTI_SECRET")) {
+        (Ok(id), Ok(secret)) if !id.is_empty() && !secret.is_empty() => {
+            let login = realtime::Login { id, secret };
+            for &(city, url) in alerts::WALTTI_FEEDS {
+                tokio::spawn(realtime::poll(
+                    city,
+                    url,
+                    alerts::EVERY,
+                    Some(login.clone()),
+                    alerts::to_input,
+                    client.clone(),
+                    inputs.clone(),
+                ));
+            }
+        }
+        _ => eprintln!("waltti: WALTTI_ID or WALTTI_SECRET missing, skipping Waltti feeds"),
+    }
     tokio::spawn(trains::load_snapshot(client.clone(), inputs.clone()));
     tokio::spawn(feeds::follow(
         "digitraffic-trains",

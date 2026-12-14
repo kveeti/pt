@@ -19,6 +19,12 @@ in
       default = 8433;
       description = "Public UDP port for WebTransport";
     };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "File with WALTTI_ID and WALTTI_SECRET";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -42,6 +48,7 @@ in
 
       serviceConfig = {
         ExecStart = "${package}/bin/publictransit";
+        EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
         Restart = "always";
         User = "publictransit";
         Group = "publictransit";

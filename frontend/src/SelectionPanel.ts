@@ -23,6 +23,14 @@ export const Departure = Schema.Struct({
   isCanceled: Schema.Boolean
 })
 
+export const Alert = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  text: Schema.optional(Schema.String),
+  url: Schema.optional(Schema.String)
+})
+export type Alert = typeof Alert.Type
+
 const PlaceStop = Schema.Struct({
   id: Schema.String,
   platform: Schema.NullOr(Schema.String),
@@ -38,7 +46,8 @@ const StopView = Schema.Struct({
   heading: Schema.optional(Schema.NullOr(Schema.Number)),
   place: Schema.NullOr(Schema.String),
   stops: Schema.Array(PlaceStop),
-  departures: Schema.Array(Departure)
+  departures: Schema.Array(Departure),
+  alerts: Schema.Array(Alert)
 })
 
 export const Line = Schema.Struct({
@@ -77,7 +86,8 @@ const Trip = Schema.Struct({
   shape: Schema.NullOr(Schema.String),
   headsign: Schema.String,
   isCanceled: Schema.Boolean,
-  stops: Schema.Array(TripStop)
+  stops: Schema.Array(TripStop),
+  alerts: Schema.Array(Alert)
 })
 
 export const StopPanel = Schema.Struct({ key: Schema.String, value: Schema.NullOr(StopView), now: Schema.Number })
@@ -134,6 +144,41 @@ const headingArrow = <M>(h: Html.H<M>, heading: number | null | undefined, mapBe
         .children(h.path.attr("d", "M6 1.2 10.2 9.8 6 7.8 1.8 9.8Z"))
     )
 }
+
+const siteOf = (url: string) => {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "")
+  } catch {
+    return url
+  }
+}
+
+export const WarningIcon = <M>(h: Html.H<M>) =>
+  h.svg
+    .attrs({ viewBox: "0 0 24 24", fill: "currentColor", "aria-hidden": "true" })
+    .children(h.path.attr("d", "M12 2.5 1.5 21h21L12 2.5Zm-1 7h2v6h-2v-6Zm0 8h2v2h-2v-2Z"))
+
+export const AlertList = <M>(h: Html.H<M>, alerts: ReadonlyArray<Alert>) =>
+  alerts.length > 0 && h.ul.class("alert-list").children(
+    ...alerts.map((alert) => {
+      const icon = WarningIcon(h)
+      const title = h.span.children(alert.title)
+      return h.li.key(alert.id).children(
+        alert.text === undefined && alert.url === undefined
+          ? h.div.class("alert-head").children(icon, title)
+          : h.details.class("alert").children(
+            h.summary.class("alert-head").onMount(SmoothClose({})).children(icon, title),
+            h.div.class("alert-body").children(
+              h.div.children(
+                alert.text !== undefined && h.p.children(alert.text),
+                alert.url !== undefined &&
+                  h.a.attrs({ href: alert.url, target: "_blank", rel: "noopener" }).children(siteOf(alert.url))
+              )
+            )
+          )
+      )
+    })
+  )
 
 const rowClass = (isCanceled: boolean, isPassed: boolean, isAnchor: boolean) =>
   [
@@ -454,6 +499,7 @@ export const SelectionPanel = <M>(
             )
         })
       ),
+      AlertList(h, stop?.alerts ?? []),
       activeDepartures !== null && stop === null && h.p.class("panel-empty").children("Stop not found"),
       activeDepartures !== null && stop !== null && rows.length === 0 && h.p.class("panel-empty").children("No departures"),
       h.ol
@@ -560,6 +606,7 @@ export const SelectionPanel = <M>(
         h.span.class("panel-off-route").attrs({ title: "Not on its route right now", "aria-label": "Not on its route right now" }).children("!"),
       close
     ),
+    AlertList(h, activeTrip?.value?.alerts ?? []),
     activeTrip !== null && activeTrip.value === null && h.p.class("panel-empty").children("No timetable"),
     h.ol.class("panel-list").onMount(ScrollToNow({ key: options.key, isLoaded: stops.length > 0 })).children(
       earlierCount > 0 && h.li.class("panel-earlier").key(options.key).children(

@@ -19,7 +19,7 @@ import {
   worldY
 } from "./MapRenderer.ts"
 import { type Motion, planFor, type Report, type Shape, shapeCoordinates, step, toReport } from "./motion.ts"
-import type { Area, Line, StopPanel, TripPanel } from "./SelectionPanel.ts"
+import type { Alert, Area, Line, StopPanel, TripPanel } from "./SelectionPanel.ts"
 
 export const Mode = Schema.Literals(["bus", "tram", "metro", "train", "ferry"])
 export type Mode = typeof Mode.Type
@@ -94,6 +94,7 @@ export type MapEvent =
   | { readonly _tag: "ChangedArea"; readonly area: typeof Area.Type }
   | { readonly _tag: "ChangedStopPanel"; readonly panel: StopPanel }
   | { readonly _tag: "ChangedTripPanel"; readonly panel: TripPanel }
+  | { readonly _tag: "ChangedAlerts"; readonly alerts: ReadonlyArray<Alert> }
   | { readonly _tag: "ChangedDebug"; readonly debug: DebugStats }
 
 interface Vehicle {
@@ -162,6 +163,7 @@ interface ServerStopPayload {
   readonly place: string | null
   readonly stops: NonNullable<StopPanel["value"]>["stops"]
   readonly departures: NonNullable<StopPanel["value"]>["departures"]
+  readonly alerts: ReadonlyArray<Alert>
 }
 
 interface ServerTripStop {
@@ -187,6 +189,7 @@ interface ServerTripPayload {
   readonly headsign: string
   readonly isCanceled: boolean
   readonly stops: ReadonlyArray<ServerTripStop>
+  readonly alerts: ReadonlyArray<Alert>
 }
 
 type ServerPanel =
@@ -198,8 +201,13 @@ interface VehicleInfoMessage {
   readonly vehicles: ReadonlyArray<readonly [number, string, string, string, string | null, string | null, VehicleStatus]>
 }
 
+interface ListedAlert extends Alert {
+  readonly bounds: readonly [number, number, number, number]
+}
+
 type LiveMessage =
   | VehicleInfoMessage
+  | { readonly alerts: ReadonlyArray<ListedAlert> }
   | { readonly panel: ServerPanel; readonly now: number }
 
 interface Circle {
@@ -1344,6 +1352,20 @@ export const ShowVehicles = Mount.makeStream(
       let latestAreaLines: ReadonlyArray<typeof Line.Type> | null = null
       let latestStopPanel: { readonly key: string; readonly value: ServerStopPayload | null } | null = null
       let latestTripPanel: { readonly key: string; readonly value: ServerTripPayload | null } | null = null
+      let listedAlerts: ReadonlyArray<ListedAlert> = []
+      let shownAlerts = "[]"
+      const emitAlerts = () => {
+        const view = map.getBounds()
+        const alerts = listedAlerts
+          .filter(({ bounds: [west, south, east, north] }) =>
+            west <= view.getEast() && east >= view.getWest() && south <= view.getNorth() && north >= view.getSouth()
+          )
+          .map(({ bounds: _, ...alert }) => alert)
+        const shown = JSON.stringify(alerts)
+        if (shown === shownAlerts) return
+        shownAlerts = shown
+        Queue.offerUnsafe(queue, { _tag: "ChangedAlerts", alerts })
+      }
       const knownStopPositions = new Map<string, { readonly name: string; readonly position: readonly [number, number] }>()
       const vehicleInfos = new Map<number, VehicleInfo>()
       let sentWanted = ""
@@ -1731,7 +1753,8 @@ export const ShowVehicles = Mount.makeStream(
               heading: value.heading,
               place: value.place,
               stops: value.stops,
-              departures: value.departures
+              departures: value.departures,
+              alerts: value.alerts
             },
             now: Date.now()
           }
@@ -1750,7 +1773,8 @@ export const ShowVehicles = Mount.makeStream(
               shape: value.shape,
               headsign: value.headsign,
               isCanceled: value.isCanceled,
-              stops: value.stops.map(({ position: _, ...rest }) => rest)
+              stops: value.stops.map(({ position: _, ...rest }) => rest),
+              alerts: value.alerts
             },
             now: Date.now()
           }
@@ -1805,6 +1829,7 @@ export const ShowVehicles = Mount.makeStream(
         pendingReport = setTimeout(() => reportArea(!isGestureActive()), Math.max(0, reportedAt + AREA_REPORT_MS - performance.now()))
       })
       map.on("moveend", () => {
+        emitAlerts()
         if (isGestureActive()) {
           clearTimeout(pendingReport)
           pendingReport = setTimeout(() => reportArea(!isGestureActive()), Math.max(0, reportedAt + AREA_REPORT_MS - performance.now()))
@@ -2129,6 +2154,11 @@ export const ShowVehicles = Mount.makeStream(
                 const message = JSON.parse(line) as LiveMessage
                 if ("vehicles" in message) {
                   learnVehicleInfos(message.vehicles)
+                  return null
+                }
+                if ("alerts" in message) {
+                  listedAlerts = message.alerts
+                  emitAlerts()
                   return null
                 }
                 const panel = message.panel

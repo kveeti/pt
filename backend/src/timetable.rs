@@ -7,6 +7,7 @@ use chrono::{Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone};
 use chrono_tz::Europe::Helsinki;
 use serde::{Deserialize, Serialize};
 
+use crate::alerts::AlertPayload;
 use crate::gtfs::{
     BYTE_ORDER_MARK, Shape, Source, Stop, Trip, meters_between_coords, read_csv, split_side,
 };
@@ -99,6 +100,7 @@ pub struct Timetable {
 struct ScheduledTrip {
     id: String,
     route: String,
+    route_id: Arc<str>,
     mode: Mode,
     headsign: String,
     stop_times: Vec<StopTime>,
@@ -235,6 +237,7 @@ pub struct StopPayload {
     pub place: Option<String>,
     pub stops: Vec<PlaceStop>,
     pub departures: Vec<PanelDeparture>,
+    pub alerts: Vec<AlertPayload>,
 }
 
 #[derive(Serialize)]
@@ -264,6 +267,7 @@ pub struct TripPayload {
     pub headsign: String,
     pub is_canceled: bool,
     pub stops: Vec<PanelTripStop>,
+    pub alerts: Vec<AlertPayload>,
 }
 
 #[derive(Deserialize)]
@@ -382,9 +386,14 @@ impl Timetable {
         let mut routes = HashMap::new();
         for row in read_csv(archive.by_name("routes.txt")?).deserialize() {
             let row: RouteRow = row?;
+            let route_id: Arc<str> = Arc::from(format!("{city}:{}", row.route_id));
             routes.insert(
                 row.route_id,
-                (row.route_short_name, Mode::from_route_type(row.route_type)),
+                (
+                    row.route_short_name,
+                    Mode::from_route_type(row.route_type),
+                    route_id,
+                ),
             );
         }
 
@@ -392,10 +401,13 @@ impl Timetable {
         let mut instances_by_trip: HashMap<String, Vec<usize>> = HashMap::new();
         for row in read_csv(archive.by_name("trips.txt")?).deserialize() {
             let row: Trip = row?;
-            let (route, mode) = routes
-                .get(&row.route_id)
-                .cloned()
-                .unwrap_or((String::new(), Mode::Bus));
+            let (route, mode, route_id) = routes.get(&row.route_id).cloned().unwrap_or_else(|| {
+                (
+                    String::new(),
+                    Mode::Bus,
+                    Arc::from(format!("{city}:{}", row.route_id)),
+                )
+            });
             if source.is_without_trains && mode == Mode::Train {
                 continue;
             }
@@ -420,6 +432,7 @@ impl Timetable {
                 self.trips.push(ScheduledTrip {
                     id,
                     route: route.clone(),
+                    route_id: route_id.clone(),
                     mode,
                     headsign: row.trip_headsign.clone(),
                     stop_times: Vec::new(),
@@ -1167,6 +1180,7 @@ impl Timetable {
             place: place_id,
             stops: sibling_stops,
             departures: passed,
+            alerts: Vec::new(),
         })
     }
 
@@ -1226,6 +1240,7 @@ impl Timetable {
             headsign: scheduled.headsign.clone(),
             is_canceled: live.is_some_and(|l| l.is_canceled),
             stops,
+            alerts: Vec::new(),
         }
     }
 
@@ -1235,6 +1250,21 @@ impl Timetable {
 
     pub fn trip_route(&self, trip: TripIndex) -> &str {
         &self.trips[trip.0 as usize].route
+    }
+
+    pub fn trip_route_id(&self, trip: TripIndex) -> &str {
+        &self.trips[trip.0 as usize].route_id
+    }
+
+    pub fn route_ids(&self) -> HashSet<&str> {
+        self.trips.iter().map(|trip| &*trip.route_id).collect()
+    }
+
+    pub fn panel_stops(&self, id: &str) -> Vec<StopIndex> {
+        match self.places.get(id) {
+            Some(place) => place.stops.clone(),
+            None => self.stop_indexes.get(id).copied().into_iter().collect(),
+        }
     }
 
     pub fn stop_positions(&self, trip: TripIndex) -> impl Iterator<Item = [f64; 2]> {
@@ -1305,6 +1335,7 @@ mod tests {
         tt.trips.push(ScheduledTrip {
             id: "hsl:t0".to_string(),
             route: "114".to_string(),
+            route_id: Arc::from("hsl:114"),
             mode: Mode::Bus,
             headsign: "Terminus".to_string(),
             stop_times: vec![

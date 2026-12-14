@@ -46,6 +46,8 @@ pub struct FeedEntity {
     trip_update: Option<TripUpdate>,
     #[prost(message, optional, tag = "4")]
     pub vehicle: Option<VehiclePosition>,
+    #[prost(message, optional, tag = "5")]
+    pub alert: Option<crate::alerts::GtfsAlert>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -94,7 +96,7 @@ struct StopTimeEvent {
     time: Option<i64>,
 }
 
-fn trip_updates(city: &'static str, feed: FeedMessage) -> Input {
+pub fn trip_updates(city: &'static str, feed: FeedMessage) -> Input {
     Input::TripUpdates {
         city,
         updates: feed
@@ -110,10 +112,18 @@ pub fn parse_hsl_trip_updates(_topic: &str, payload: &[u8]) -> Option<Input> {
     Some(trip_updates("hsl", feed))
 }
 
+#[derive(Clone)]
+pub struct Login {
+    pub id: String,
+    pub secret: String,
+}
+
 pub async fn poll(
     city: &'static str,
     url: &'static str,
     every: Duration,
+    login: Option<Login>,
+    to_input: fn(&'static str, FeedMessage) -> Input,
     client: reqwest::Client,
     inputs: mpsc::UnboundedSender<Input>,
 ) {
@@ -123,12 +133,12 @@ pub async fn poll(
 
     loop {
         interval.tick().await;
-        match fetch(&client, url, &mut etag).await {
+        match fetch(&client, url, login.as_ref(), &mut etag).await {
             Ok(Some(feed)) => {
-                let _ = inputs.send(trip_updates(city, feed));
+                let _ = inputs.send(to_input(city, feed));
             }
             Ok(None) => {}
-            Err(error) => eprintln!("{city} trip updates: {error}"),
+            Err(error) => eprintln!("{url}: {error}"),
         }
     }
 }
@@ -136,9 +146,13 @@ pub async fn poll(
 async fn fetch(
     client: &reqwest::Client,
     url: &str,
+    login: Option<&Login>,
     etag: &mut Option<HeaderValue>,
 ) -> anyhow::Result<Option<FeedMessage>> {
     let mut request = client.get(url);
+    if let Some(login) = login {
+        request = request.basic_auth(&login.id, Some(&login.secret));
+    }
     if let Some(etag) = etag.as_ref() {
         request = request.header(IF_NONE_MATCH, etag);
     }

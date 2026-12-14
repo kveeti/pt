@@ -1,10 +1,13 @@
 import { Command, Mount, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
-import { Schema } from "effect"
+import { Effect, Schema } from "effect"
 import { AppRoute } from "./routes.ts"
 import { DebugPanel } from "./DebugPanel.ts"
-import { Area, AreaSheet, isInSamePlace, nextStopIndex, Sheet, SelectionPanel, StopPanel, TripPanel } from "./SelectionPanel.ts"
+import { Alert, AlertList, WarningIcon, Area, AreaSheet, isInSamePlace, nextStopIndex, Sheet, SelectionPanel, StopPanel, TripPanel } from "./SelectionPanel.ts"
 import { DebugStats, Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
+
+const READ_ALERTS_KEY = "readAlerts"
+const MAX_READ_ALERTS = 500
 
 const MODE_LABELS: Record<Mode, string> = {
   bus: "Bus",
@@ -27,6 +30,8 @@ const AppMessage = UiSchema.TaggedEnum({
   ChangedArea: { area: Area },
   ChangedStopPanel: { panel: StopPanel },
   ChangedTripPanel: { panel: TripPanel },
+  ChangedAlerts: { alerts: Schema.Array(Alert) },
+  ClickedAlerts: {},
   ChangedDebug: { debug: DebugStats },
   ClickedFilters: {},
   ClickedLocate: {},
@@ -61,6 +66,23 @@ const nextSheetKey = (
   return isSamePlace ? model.sheetKey : baseRouteKey(route)
 }
 
+const storedReadAlertIds = (): Array<string> => {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(READ_ALERTS_KEY) ?? "[]")
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : []
+  } catch {
+    return []
+  }
+}
+
+const SaveReadAlerts = Command.make("SaveReadAlerts", { args: { ids: Schema.Array(Schema.String) } }, ({ ids }) =>
+  Effect.try(() => localStorage.setItem(READ_ALERTS_KEY, JSON.stringify(ids))).pipe(Effect.ignore))
+
+const withRead = (readIds: ReadonlyArray<string>, alerts: ReadonlyArray<Alert>) => {
+  const unread = alerts.map((alert) => alert.id).filter((id) => !readIds.includes(id))
+  return unread.length === 0 ? readIds : [...readIds, ...unread].slice(-MAX_READ_ALERTS)
+}
+
 const toggle = <A>(items: ReadonlyArray<A>, item: A): Array<A> =>
   items.includes(item) ? items.filter((other) => other !== item) : [...items, item]
 
@@ -81,6 +103,9 @@ export const App = Html.component({
     area: Schema.NullOr(Area),
     stopPanel: Schema.NullOr(StopPanel),
     tripPanel: Schema.NullOr(TripPanel),
+    alerts: Schema.Array(Alert),
+    isAlertsOpen: Schema.Boolean,
+    readAlertIds: Schema.Array(Schema.String),
     locateCount: Schema.Number,
     isDebugOpen: Schema.Boolean,
     isShowingDebugTiles: Schema.Boolean,
@@ -104,6 +129,9 @@ export const App = Html.component({
     area: null,
     stopPanel: null,
     tripPanel: null,
+    alerts: [],
+    isAlertsOpen: false,
+    readAlertIds: storedReadAlertIds(),
     locateCount: 0,
     isDebugOpen: false,
     isShowingDebugTiles: false,
@@ -139,7 +167,8 @@ export const App = Html.component({
         isFocusing: true,
         focusContextId: null,
         isFollowing: false,
-        isFiltersOpen: false
+        isFiltersOpen: false,
+        isAlertsOpen: false
       })
         .run(Router.push(AppRoute, route).pipe(Command.asNoop)),
     ChangedVehicle: ($, { vehicle }) => $.evolve({ vehicle }),
@@ -151,8 +180,20 @@ export const App = Html.component({
     ChangedArea: ($, { area }) => $.evolve({ area }),
     ChangedStopPanel: ($, { panel }) => $.evolve({ stopPanel: panel }),
     ChangedTripPanel: ($, { panel }) => $.evolve({ tripPanel: panel }),
+    ChangedAlerts: ($, { alerts }) => {
+      const isAlertsOpen = $.model.isAlertsOpen && alerts.length > 0
+      const readAlertIds = isAlertsOpen ? withRead($.model.readAlertIds, alerts) : $.model.readAlertIds
+      const step = $.evolve({ alerts, isAlertsOpen, readAlertIds })
+      return readAlertIds === $.model.readAlertIds ? step : step.run(SaveReadAlerts.make({ ids: readAlertIds }).pipe(Command.asNoop))
+    },
+    ClickedAlerts: ($) => {
+      const isAlertsOpen = !$.model.isAlertsOpen
+      const readAlertIds = isAlertsOpen ? withRead($.model.readAlertIds, $.model.alerts) : $.model.readAlertIds
+      const step = $.evolve({ isAlertsOpen, readAlertIds, isFiltersOpen: false })
+      return readAlertIds === $.model.readAlertIds ? step : step.run(SaveReadAlerts.make({ ids: readAlertIds }).pipe(Command.asNoop))
+    },
     ChangedDebug: ($, { debug }) => $.evolve({ debug }),
-    ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen }),
+    ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen, isAlertsOpen: false }),
     ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1, isFollowing: false }),
     ClickedDebug: ($) => $.evolve({ isDebugOpen: (isOpen) => !isOpen }),
     ClickedDebugTiles: ($) => $.evolve({ isShowingDebugTiles: (isShowing) => !isShowing }),
@@ -174,6 +215,7 @@ export const App = Html.component({
     const stopIds = trip?.value?.stops.map((stop) => stop.id) ?? []
     const nextIndex = trip === null ? -1 : nextStopIndex(trip)
     const passedCount = nextIndex === -1 ? stopIds.length : nextIndex
+    const unreadAlertCount = model.alerts.filter((alert) => !model.readAlertIds.includes(alert.id)).length
     return h.main(
       h.div.class("map").onMount(
         ShowVehicles({
@@ -218,6 +260,8 @@ export const App = Html.component({
                 return AppMessage.ChangedStopPanel({ panel: event.panel })
               case "ChangedTripPanel":
                 return AppMessage.ChangedTripPanel({ panel: event.panel })
+              case "ChangedAlerts":
+                return AppMessage.ChangedAlerts({ alerts: event.alerts })
               case "ChangedDebug":
                 return AppMessage.ChangedDebug({ debug: event.debug })
             }
@@ -267,6 +311,21 @@ export const App = Html.component({
             })
             .children(h.polygon.attr("points", "3 11 22 2 13 21 11 13 3 11"))
         ),
+      model.alerts.length > 0 && h.div.class("alerts").children(
+        model.isAlertsOpen && h.div.class("alerts-popover").children(AlertList(h, model.alerts)),
+        h.button
+          .class(model.isFiltersOpen ? "alerts-toggle is-hidden" : "alerts-toggle")
+          .attrs({
+            type: "button",
+            "aria-label": "Alerts",
+            "aria-expanded": model.isAlertsOpen ? "true" : "false"
+          })
+          .on("click", AppMessage.ClickedAlerts())
+          .children(
+            WarningIcon(h),
+            unreadAlertCount > 0 && h.span.class("alerts-count").children(String(unreadAlertCount))
+          )
+      ),
       h.div.class("filters").children(
         h.div.class(model.isFiltersOpen ? "filters-sheet is-open" : "filters-sheet").children(
           h.div.class("filter-group").children(

@@ -4,6 +4,9 @@ MAKEFLAGS += -j
 CERT := .cert/lan.pem
 CERT_KEY := .cert/lan.key
 
+-include walttienv
+export WALTTI_ID WALTTI_SECRET
+
 backdev:
 	@cd backend && cargo run
 
