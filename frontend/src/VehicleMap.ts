@@ -2661,7 +2661,7 @@ export const ShowVehicles = Mount.makeStream(
                 const isWide = mapWidth >= WIDE_MIN_WIDTH
                 const panelWidth = isWide ? PANEL_WIDTH_PIXELS : 0
                 const marginX = Math.max(PAIR_FRAME_MIN_MARGIN, (mapWidth - panelWidth) * PAIR_FRAME_MARGIN_RATIO)
-                const marginY = Math.max(PAIR_FRAME_MIN_MARGIN, mapHeight * PAIR_FRAME_MARGIN_RATIO)
+                const marginY = Math.max(PAIR_FRAME_MIN_MARGIN, (mapHeight - padBottom) * PAIR_FRAME_MARGIN_RATIO)
                 map.fitBounds(
                   [
                     [Math.min(center[0], context[0]), Math.min(center[1], context[1])],
