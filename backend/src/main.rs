@@ -242,6 +242,17 @@ async fn main() -> anyhow::Result<()> {
                     inputs.clone(),
                 ));
             }
+            for &(city, url) in realtime::WALTTI_TRIP_UPDATES {
+                tokio::spawn(realtime::poll(
+                    city,
+                    url,
+                    Duration::from_secs(5),
+                    Some(login.clone()),
+                    realtime::trip_updates,
+                    client.clone(),
+                    inputs.clone(),
+                ));
+            }
         }
         _ => eprintln!("waltti: WALTTI_ID or WALTTI_SECRET missing, skipping Waltti feeds"),
     }

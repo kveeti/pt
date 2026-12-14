@@ -10,6 +10,25 @@ use crate::live::Input;
 use crate::timetable::{StopTime, TripIndex};
 use crate::tracker::Prediction;
 
+pub const WALTTI_TRIP_UPDATES: &[(&str, &str)] = &[
+    (
+        "oulu",
+        "https://data.waltti.fi/oulu/api/gtfsrealtime/v1.0/feed/tripupdate",
+    ),
+    (
+        "linkki",
+        "https://data.waltti.fi/jyvaskyla/api/gtfsrealtime/v1.0/feed/tripupdate",
+    ),
+    (
+        "lahti",
+        "https://data.waltti.fi/lahti/api/gtfsrealtime/v1.0/feed/tripupdate",
+    ),
+    (
+        "joensuu",
+        "https://data.waltti.fi/joensuu/api/gtfsrealtime/v1.0/feed/tripupdate",
+    ),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 enum TripRelationship {
