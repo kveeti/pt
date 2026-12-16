@@ -53,12 +53,6 @@ export interface Motion {
   heading: number | null
 }
 
-export interface Timing {
-  readonly predictMs: number
-  readonly frameSeconds: number
-  readonly isResuming: boolean
-}
-
 const MIN_PREDICT_MS = 4000
 const MAX_PREDICT_MS = 30000
 const PREDICT_GAPS = 3
@@ -264,8 +258,15 @@ export const planFor = (report: Report): Plan => {
   return MOVING
 }
 
-export const step = (motion: Motion, report: Report, shape: Shape | null, plan: Plan, timing: Timing) => {
-  const { predictMs, frameSeconds, isResuming } = timing
+export const step = (
+  motion: Motion,
+  report: Report,
+  shape: Shape | null,
+  plan: Plan,
+  predictMs: number,
+  frameSeconds: number,
+  isResuming: boolean
+) => {
   const seconds = predictMs / 1000
   const isPredicting = predictMs < report.maxPredictMs
 

@@ -128,7 +128,8 @@ const FpsGraph = Mount.make(
 
           if (readout !== null && now - lastReadout >= FPS_READOUT_MS && recentCount > 0) {
             lastReadout = now
-            readout.textContent = `${Math.round(avgFps)} · min ${Math.round(minInWindow)} · peak ${Math.round(peakDt)}ms`
+            readout.textContent =
+              `${String(Math.round(avgFps)).padStart(3)} fps  min ${String(Math.round(minInWindow)).padEnd(3)}  max ${`${Math.round(peakDt)}ms`.padEnd(5)}`
           }
 
           ctx.save()
@@ -221,42 +222,44 @@ const FpsGraph = Mount.make(
     })
 )
 
-export const DebugPanel = <M>(
+export const DebugMenu = Schema.Literals(["places", "resets"])
+export type DebugMenu = typeof DebugMenu.Type
+
+const ICON_ATTRS = {
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "currentColor",
+  "stroke-width": "2",
+  "stroke-linecap": "round",
+  "stroke-linejoin": "round",
+  "aria-hidden": "true"
+} as const
+
+export const Debug = <M>(
   h: Html.H<M>,
   options: {
     readonly isOpen: boolean
+    readonly isShowingStatus: boolean
+    readonly menu: DebugMenu | null
     readonly isShowingTiles: boolean
+    readonly isShowingStats: boolean
     readonly resetCount: number
     readonly stats: DebugStats | null
     readonly onToggle: M
+    readonly onToggleStatus: M
+    readonly onToggleMenu: (menu: DebugMenu) => M
     readonly onToggleTiles: M
+    readonly onToggleStats: M
     readonly onReset: M
+    readonly onReconnect: M
+    readonly onUnreadAlerts: M
+    readonly onReload: M
+    readonly onClearCache: M
     readonly onJump: (place: string) => M
   }
 ) => {
-  if (!options.isOpen) {
-    return h.div.class("debug").children(
-      h.button
-        .class("debug-toggle")
-        .attrs({ type: "button", "aria-label": "Open debug panel" })
-        .on("click", options.onToggle)
-        .children(
-          h.svg
-            .attrs({
-              viewBox: "0 0 24 24",
-              fill: "none",
-              stroke: "currentColor",
-              "stroke-width": "2",
-              "stroke-linecap": "round",
-              "stroke-linejoin": "round",
-              "aria-hidden": "true"
-            })
-            .children(h.polyline.attr("points", "22 12 18 12 15 21 9 3 6 12 2 12"))
-        )
-    )
-  }
-
   const { stats } = options
+  const pressed = (isPressed: boolean) => isPressed ? "true" : "false"
   const tierLabel = stats === null
     ? "…"
     : stats.detailTiles.length > 0
@@ -266,56 +269,46 @@ export const DebugPanel = <M>(
     : "z6 wide (thinned)"
 
   return h.div.class("debug").children(
-    h.div.class("debug-card").children(
-      h.div.class("debug-header").children(
-        h.span.class("debug-title").children(
-          h.span.class(stats?.connection === "connected" ? "debug-dot is-connected" : "debug-dot"),
-          "Debug"
-        ),
-        h.div.class("debug-actions").children(
-          h.button
-            .class("debug-pill")
-            .attrs({ type: "button", "aria-pressed": options.isShowingTiles ? "true" : "false" })
-            .on("click", options.onToggleTiles)
-            .children("Tiles"),
-          h.button
-            .class("debug-pill")
-            .attrs({ type: "button" })
-            .on("click", options.onReset)
-            .children("Reset"),
-          h.button
-            .class("debug-close")
-            .attrs({ type: "button", "aria-label": "Close debug panel" })
-            .on("click", options.onToggle)
-            .children("×")
+    !import.meta.env.DEV && h.button
+      .class("debug-toggle")
+      .attrs({ type: "button", "aria-label": "Debug", "aria-pressed": pressed(options.isOpen) })
+      .on("click", options.onToggle)
+      .children(h.svg.attrs(ICON_ATTRS).children(h.polyline.attr("points", "22 12 18 12 15 21 9 3 6 12 2 12"))),
+    options.isOpen && h.div.class("debug-readouts").children(
+      options.isShowingStatus && h.div.class("debug-status").onMount(FpsGraph({ resetCount: options.resetCount })).children(
+        h.span.class(stats?.connection === "connected" ? "debug-dot is-connected" : "debug-dot"),
+        h.span.class("debug-fps-readout").children("—"),
+        h.canvas.class("debug-fps-canvas"),
+        stats !== null && h.span.class("debug-position").children(`z${stats.zoom.toFixed(1)} · ${stats.lat.toFixed(3)}, ${stats.lon.toFixed(3)}`),
+        stats !== null && stats.slowFrames.length > 0 && h.div.class("debug-slow").children(
+          ...stats.slowFrames.map((slow) =>
+            h.div.children(
+              [
+                `${slow.gapMs.toFixed(0)}ms`.padStart(5),
+                `ours ${slow.oursMs.toFixed(1)}`,
+                ...([
+                  ["stops", slow.stopsMs],
+                  ["text", slow.textMs],
+                  ["cam", slow.camMs],
+                  ["route", slow.routeMs],
+                  ["layout", slow.layoutMs],
+                  ["map", slow.mapMs]
+                ] as const).filter(([, ms]) => ms >= 0.1).map(([label, ms]) => `${label} ${ms.toFixed(1)}`),
+                ...(slow.tiles > 0 ? [`tiles ${slow.tiles}`] : []),
+                ...(slow.domChanges > 0 ? [`dom ${slow.domChanges}`] : []),
+                ...(slow.isGc ? ["gc"] : []),
+                `${slow.ageSeconds.toFixed(0)}s`
+              ].join("  ")
+            )
+          )
         )
       ),
-      stats === null
-        ? h.div.class("debug-section").children("Connecting…")
-        : h.div.class("debug-body").children(
-          h.div.class("debug-meta").children(
-            h.span.children(`z${stats.zoom.toFixed(1)} · ${stats.lat.toFixed(3)}, ${stats.lon.toFixed(3)}`),
-            h.span.class("debug-tier").children(tierLabel)
-          ),
-          h.div.class("debug-places").children(
-            ...[DEBUG_FINLAND, ...Object.keys(DEBUG_PLACES)].map((place) =>
-              h.button
-                .class("debug-pill")
-                .attrs({ type: "button" })
-                .on("click", options.onJump(place))
-                .children(place)
-            )
-          ),
-          h.div.class("debug-section").onMount(FpsGraph({ resetCount: options.resetCount })).children(
+      options.isShowingStats && h.div.class("debug-stats").children(
+        stats === null
+          ? h.span.children("Connecting…")
+          : h.div.class("debug-stats-body").children(
             h.div.class("debug-section-title").children(
-              h.span.children("FPS (5s)"),
-              h.span.class("debug-total debug-fps-readout").children("—")
-            ),
-            h.canvas.class("debug-fps-canvas")
-          ),
-          h.div.class("debug-section").children(
-            h.div.class("debug-section-title").children(
-              h.span.children("Flow (5s)"),
+              h.span.children(`Flow · ${tierLabel}`),
               h.span.class("debug-total").children(
                 `${formatRate(stats.totalBytesPerSec)} · ${formatBytes(stats.sessionBytes)} (${formatDuration(stats.sessionSeconds)})`
               )
@@ -333,43 +326,102 @@ export const DebugPanel = <M>(
               h.span.class("debug-label").children(h.span.class("debug-swatch is-stream"), "Stream"),
               h.span.class("debug-val").children(formatRate(stats.streamBytesPerSec)),
               h.span.class("debug-sub").children(`${formatCount(stats.streamMessagesPerSec)} msg/s`)
-            )
-          ),
-          h.div.class("debug-section").children(
-            h.div.class("debug-section-title").children(
-              h.span.children("Subscriptions"),
-              stats.connectCount > 1 && h.span.class("debug-sub").children(`reconn ×${stats.connectCount - 1}`)
             ),
             h.div.class("debug-kv").children(
-              h.span.class("debug-label").children("Detail tiles"),
-              h.span.class("debug-val").children(`${stats.detailTiles.length}`),
-              h.span.class("debug-label").children(stats.overviewTier === "regional" ? "Overview (z8)" : "Overview (z6)"),
-              h.span.class("debug-val").children(`${stats.overviewTiles.length}`),
-              h.span.class("debug-label").children("Trips / Vehicles"),
-              h.span.class("debug-val").children(`${stats.wantedTrips.length} / ${stats.wantedVehicles.length}`)
-            ),
-            h.details.class("debug-details").children(
-              h.summary.children("Inspect keys"),
-              h.div.class("debug-keys").children(
-                h.div.children(`z10: ${stats.detailTiles.length > 0 ? stats.detailTiles.join(", ") : "—"}`),
-                h.div.children(`ovw: ${stats.overviewTiles.length > 0 ? stats.overviewTiles.join(", ") : "—"}`),
-                stats.wantedVehicles.length > 0 && h.div.children(`veh: ${stats.wantedVehicles.join(", ")}`),
-                stats.wantedTrips.length > 0 && h.div.children(`trp: ${stats.wantedTrips.join(", ")}`)
-              )
-            )
-          ),
-          h.div.class("debug-section").children(
-            h.div.class("debug-section-title").children(h.span.children("State")),
-            h.div.class("debug-kv").children(
-              h.span.class("debug-label").children("Vehicles"),
-              h.span.class("debug-val").children(`${stats.drawnVehicles} drawn / ${stats.trackedVehicles} live / ${stats.knownVehicles} known`),
+              h.span.class("debug-label").children("Tiles detail / overview"),
+              h.span.class("debug-val").children(`${stats.detailTiles.length} / ${stats.overviewTiles.length}`),
+              h.span.class("debug-label").children("Trips / vehicles"),
+              h.span.class("debug-val").children(`${stats.wantedTrips.length} / ${stats.wantedVehicles.length}`),
+              h.span.class("debug-label").children("Vehicles drawn / live / known"),
+              h.span.class("debug-val").children(`${stats.drawnVehicles} / ${stats.trackedVehicles} / ${stats.knownVehicles}`),
               h.span.class("debug-label").children("Area lines"),
               h.span.class("debug-val").children(`${stats.liveTrips}`),
               h.span.class("debug-label").children("Draw peak (5s)"),
               h.span.class("debug-val").children(`${stats.drawMs.toFixed(1)} ms`),
-              h.span.class("debug-label").children("Cache"),
-              h.span.class("debug-val").children(`${stats.cachedShapes} shapes · ${stats.cachedStopTiles} stop tiles`)
+              h.span.class("debug-label").children("Collections / s"),
+              h.span.class("debug-val").children(stats.gcPerSecond.toFixed(1)),
+              h.span.class("debug-label").children("Cache shapes / stop tiles"),
+              h.span.class("debug-val").children(`${stats.cachedShapes} / ${stats.cachedStopTiles}`),
+              stats.connectCount > 1 && h.span.class("debug-label").children("Reconnects"),
+              stats.connectCount > 1 && h.span.class("debug-val").children(`${stats.connectCount - 1}`)
             )
+          )
+      )
+    ),
+    options.isOpen && h.div.class("debug-control is-status").children(
+      h.button
+        .class("debug-button")
+        .attrs({ type: "button", "aria-label": "Status", "aria-pressed": pressed(options.isShowingStatus) })
+        .on("click", options.onToggleStatus)
+        .children(
+          h.svg.attrs(ICON_ATTRS).children(
+            h.circle.attrs({ cx: "12", cy: "12", r: "8" }),
+            h.path.attr("d", "M12 2v4M12 18v4M2 12h4M18 12h4")
+          )
+        )
+    ),
+    options.isOpen && h.div.class("debug-control is-jump").children(
+      options.menu === "places" && h.div.class("debug-menu").children(
+        ...[DEBUG_FINLAND, ...Object.keys(DEBUG_PLACES)].map((place) =>
+          h.button
+            .class("debug-menu-item")
+            .attrs({ type: "button" })
+            .on("click", options.onJump(place))
+            .children(place)
+        )
+      ),
+      h.button
+        .class("debug-button")
+        .attrs({ type: "button", "aria-label": "Jump to place", "aria-expanded": pressed(options.menu === "places") })
+        .on("click", options.onToggleMenu("places"))
+        .children(
+          h.svg.attrs(ICON_ATTRS).children(
+            h.path.attr("d", "M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"),
+            h.circle.attrs({ cx: "12", cy: "10", r: "3" })
+          )
+        )
+    ),
+    options.isOpen && h.div.class("debug-control is-stats").children(
+      h.button
+        .class("debug-button")
+        .attrs({ type: "button", "aria-label": "Stats", "aria-pressed": pressed(options.isShowingStats) })
+        .on("click", options.onToggleStats)
+        .children(
+          h.svg.attrs(ICON_ATTRS).children(
+            h.path.attr("d", "M18 20V10M12 20V4M6 20v-6")
+          )
+        )
+    ),
+    options.isOpen && h.div.class("debug-control is-tiles").children(
+      h.button
+        .class("debug-button")
+        .attrs({ type: "button", "aria-label": "Tiles", "aria-pressed": pressed(options.isShowingTiles) })
+        .on("click", options.onToggleTiles)
+        .children(
+          h.svg.attrs(ICON_ATTRS).children(
+            h.rect.attrs({ x: "3", y: "3", width: "7", height: "7" }),
+            h.rect.attrs({ x: "14", y: "3", width: "7", height: "7" }),
+            h.rect.attrs({ x: "14", y: "14", width: "7", height: "7" }),
+            h.rect.attrs({ x: "3", y: "14", width: "7", height: "7" })
+          )
+        )
+    ),
+    options.isOpen && h.div.class("debug-control is-reset").children(
+      options.menu === "resets" && h.div.class("debug-menu").children(
+        h.button.class("debug-menu-item").attrs({ type: "button" }).on("click", options.onReset).children("Reset stats"),
+        h.button.class("debug-menu-item").attrs({ type: "button" }).on("click", options.onReconnect).children("Reconnect"),
+        h.button.class("debug-menu-item").attrs({ type: "button" }).on("click", options.onUnreadAlerts).children("Unread alerts"),
+        h.button.class("debug-menu-item").attrs({ type: "button" }).on("click", options.onReload).children("Reload"),
+        h.button.class("debug-menu-item").attrs({ type: "button" }).on("click", options.onClearCache).children("Clear cache")
+      ),
+      h.button
+        .class("debug-button")
+        .attrs({ type: "button", "aria-label": "Reset", "aria-expanded": pressed(options.menu === "resets") })
+        .on("click", options.onToggleMenu("resets"))
+        .children(
+          h.svg.attrs(ICON_ATTRS).children(
+            h.path.attr("d", "M3 12a9 9 0 1 0 3-6.7L3 8"),
+            h.path.attr("d", "M3 3v5h5")
           )
         )
     )

@@ -26,7 +26,7 @@ const DEPARTURE_COUNT: usize = 20;
 const PLACE_DEPARTURE_COUNT: usize = 40;
 const PLACE_PASSED_LIMIT: usize = 10;
 const AREA_LOOKAHEAD_SECONDS: i64 = 12 * 60 * 60;
-const AREA_MAX_LINES: usize = 40;
+const AREA_MAX_LINES: usize = 15;
 pub const MAX_AREA_RADIUS_METERS: f64 = 10_000.0;
 const METERS_PER_DEGREE: f64 = 111_320.0;
 const CROSS_FEED_MERGE_RADIUS_METERS: f64 = 300.0;
@@ -1014,11 +1014,6 @@ impl Timetable {
             }
         }
 
-        lines.sort_by_key(|line| {
-            line.departures
-                .first()
-                .map_or(i64::MAX, |d| d.live_time.unwrap_or(d.time))
-        });
         if lines.len() > AREA_MAX_LINES {
             lines.truncate(AREA_MAX_LINES);
         }

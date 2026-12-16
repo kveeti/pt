@@ -53,17 +53,16 @@ export const worldY = (lat: number): number => {
 export const projectDelta = (
   wx: number,
   wy: number,
-  cam: CameraView
-): [number, number] => {
+  cam: CameraView,
+  out: { x: number; y: number }
+) => {
   let dwx = wx - cam.centerWx
   if (dwx > 0.5) dwx -= 1
   else if (dwx < -0.5) dwx += 1
   const dx = dwx * cam.worldSize
   const dy = (wy - cam.centerWy) * cam.worldSize
-  return [
-    cam.centerScreenX + dx * cam.cosB + dy * cam.sinB,
-    cam.centerScreenY - dx * cam.sinB + dy * cam.cosB
-  ]
+  out.x = cam.centerScreenX + dx * cam.cosB + dy * cam.sinB
+  out.y = cam.centerScreenY - dx * cam.sinB + dy * cam.cosB
 }
 
 export const createRectBatch = (initialCapacity = 128): RectBatch => ({
@@ -549,7 +548,9 @@ export class MapRenderer {
   private atlasTexture!: WebGLTexture
   private readonly scratchCanvas: HTMLCanvasElement
   private readonly scratchCtx: CanvasRenderingContext2D
-  private readonly atlasEntries = new Map<string, AtlasEntry>()
+  private readonly badgeEntries = new Map<string, AtlasEntry>()
+  private readonly lightNameEntries = new Map<string, AtlasEntry>()
+  private readonly darkNameEntries = new Map<string, AtlasEntry>()
   private atlasDpr = 1
   private atlasX = ATLAS_PAD
   private atlasY = ATLAS_PAD
@@ -593,7 +594,7 @@ export class MapRenderer {
     this.scratchCanvas = document.createElement("canvas")
     this.scratchCanvas.width = 512
     this.scratchCanvas.height = 64
-    this.scratchCtx = this.scratchCanvas.getContext("2d", { willReadFrequently: false })!
+    this.scratchCtx = this.scratchCanvas.getContext("2d", { willReadFrequently: true })!
     this.atlasDpr = Math.min(2, Math.max(0.5, window.devicePixelRatio || 1))
 
     this.initGl()
@@ -701,7 +702,7 @@ export class MapRenderer {
   }
 
   private clearAtlas() {
-    this.atlasEntries.clear()
+    this.clearAtlasEntries()
     this.atlasX = ATLAS_PAD
     this.atlasY = ATLAS_PAD
     this.atlasRowH = 0
@@ -714,18 +715,22 @@ export class MapRenderer {
     }
   }
 
-  private atlasKey(text: string, style: LabelStyle): string {
-    const normalized = style === "pill" || style === "stopCode" ? "badge" : style
-    return `${normalized}\0${text}`
+  private clearAtlasEntries() {
+    this.badgeEntries.clear()
+    this.lightNameEntries.clear()
+    this.darkNameEntries.clear()
+  }
+
+  private entriesFor(style: LabelStyle) {
+    return style === "stopNameLight" ? this.lightNameEntries : style === "stopNameDark" ? this.darkNameEntries : this.badgeEntries
   }
 
   hasLabel(text: string, style: LabelStyle): boolean {
-    return this.atlasEntries.has(this.atlasKey(text, style))
+    return this.entriesFor(style).has(text)
   }
 
   getLabel(text: string, style: LabelStyle): AtlasEntry {
-    const key = this.atlasKey(text, style)
-    const existing = this.atlasEntries.get(key)
+    const existing = this.entriesFor(style).get(text)
     if (existing !== undefined) return existing
 
     const dpr = this.atlasDpr
@@ -817,7 +822,7 @@ export class MapRenderer {
     }
     this.atlasX += pxW + ATLAS_PAD
     if (pxH > this.atlasRowH) this.atlasRowH = pxH
-    this.atlasEntries.set(key, entry)
+    this.entriesFor(style).set(text, entry)
     return entry
   }
 
@@ -1067,7 +1072,7 @@ export class MapRenderer {
     this.rectBuffers.clear()
     this.arrowBuffers.clear()
     this.textBuffers.clear()
-    this.atlasEntries.clear()
+    this.clearAtlasEntries()
     this.scratchCanvas.width = 0
     this.scratchCanvas.height = 0
     this.canvas.width = 0

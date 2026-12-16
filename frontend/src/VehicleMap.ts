@@ -2,7 +2,6 @@ import { Mount } from "@effect/ui"
 import { Effect, Queue, Schedule, Schema, Stream } from "effect"
 import maplibregl, { type ExpressionSpecification, type GeoJSONSource } from "maplibre-gl"
 import {
-  type CameraView,
   createArrowBatch,
   createRectBatch,
   createTextBatch,
@@ -65,7 +64,22 @@ export const DebugStats = Schema.Struct({
   liveTrips: Schema.Number,
   cachedShapes: Schema.Number,
   cachedStopTiles: Schema.Number,
-  drawMs: Schema.Number
+  drawMs: Schema.Number,
+  gcPerSecond: Schema.Number,
+  slowFrames: Schema.Array(Schema.Struct({
+    ageSeconds: Schema.Number,
+    gapMs: Schema.Number,
+    oursMs: Schema.Number,
+    mapMs: Schema.Number,
+    tiles: Schema.Number,
+    domChanges: Schema.Number,
+    textMs: Schema.Number,
+    stopsMs: Schema.Number,
+    camMs: Schema.Number,
+    routeMs: Schema.Number,
+    layoutMs: Schema.Number,
+    isGc: Schema.Boolean
+  }))
 })
 export type DebugStats = typeof DebugStats.Type
 
@@ -216,15 +230,47 @@ interface Circle {
   readonly radius: number
 }
 
-interface Sliding {
+interface Placed {
   offset: [number, number]
-  bundleKey: string
-  bundleIndex: number
   slideFrom: [number, number]
   slideStartedAt: number
+  bundleId: number
+  bundleSize: number
+  bundleIndex: number
+  x: number
+  y: number
+  halfWidth: number
+  halfHeight: number
+  isRowStart: boolean
+  groupParent: Placed | null
+  groupSize: number
+  groupStart: number
+  groupEnd: number
+  sweepStamp: number
+  isInSweep: boolean
 }
 
-interface TrackedVehicle extends Sliding {
+const unplaced = (): Placed => ({
+  offset: [0, 0],
+  slideFrom: [0, 0],
+  slideStartedAt: 0,
+  bundleId: 0,
+  bundleSize: 0,
+  bundleIndex: 0,
+  x: 0,
+  y: 0,
+  halfWidth: 0,
+  halfHeight: 0,
+  isRowStart: false,
+  groupParent: null,
+  groupSize: 0,
+  groupStart: 0,
+  groupEnd: 0,
+  sweepStamp: 0,
+  isInSweep: false
+})
+
+interface TrackedVehicle extends Placed {
   vehicle: Vehicle
   report: Report
   detailAt: number
@@ -235,44 +281,56 @@ interface TrackedVehicle extends Sliding {
   seenAt: number
   forgetAfterMs: number
   isAway: boolean
+  wx: number
+  wy: number
 }
 
-interface TrackedStop extends Sliding {
+interface TrackedStop extends Placed {
   readonly stop: Stop
   readonly wx: number
   readonly wy: number
   readonly place: string
   readonly placeName: string
   readonly platform: string
+  label: string
+  relX: number
+  relY: number
+  consideredAt: number
+  placeAvgX: number
+  placeAvgY: number
+  placeMinIndex: number
 }
 
-type VehiclePlacement = {
-  readonly kind: "vehicle"
-  readonly id: string
-  readonly text: string
-  readonly item: TrackedVehicle
-  readonly wx: number
-  readonly wy: number
-  x: number
-  y: number
-  readonly halfWidth: number
-  readonly halfHeight: number
+class ScratchList<T> {
+  readonly items: Array<T> = []
+  count = 0
+
+  add(item: T) {
+    this.items[this.count++] = item
+  }
+
+  reuse(create: () => T): T {
+    const item = this.items[this.count] ?? create()
+    this.items[this.count++] = item
+    return item
+  }
+
+  clear() {
+    this.count = 0
+  }
 }
 
-type StopPlacement = {
-  readonly kind: "stop"
-  readonly id: string
-  readonly text: string
-  readonly item: TrackedStop
-  readonly relX: number
-  readonly relY: number
-  x: number
-  y: number
-  readonly halfWidth: number
-  readonly halfHeight: number
+const sortSlice = <T>(items: Array<T>, start: number, end: number, compare: (a: T, b: T) => number) => {
+  for (let i = start + 1; i < end; i++) {
+    const item = items[i]!
+    let j = i - 1
+    while (j >= start && compare(items[j]!, item) > 0) {
+      items[j + 1] = items[j]!
+      j--
+    }
+    items[j + 1] = item
+  }
 }
-
-type Placement = VehiclePlacement | StopPlacement
 
 const FORGET_AFTER_MS = 8000
 const TRAIN_FORGET_AFTER_MS = 90000
@@ -306,6 +364,8 @@ const DEBUG_BUCKET_MS = 500
 const DEBUG_BUCKETS = 10
 const DEBUG_WINDOW_MS = DEBUG_BUCKET_MS * DEBUG_BUCKETS
 const DEBUG_REPORT_MS = 500
+const SLOW_FRAME_RATIO = 1.5
+const SLOW_FRAME_COUNT = 3
 const FADE_MS = 400
 const APPEAR_SCALE = 0.6
 const KMH_PER_METERS_PER_SECOND = 3.6
@@ -315,9 +375,8 @@ const LABEL_MIN_ZOOM = 13
 const FAINT_STOP_MIN_ZOOM = 12
 const STOP_MIN_ZOOM = 13.5
 const STOP_NAME_MIN_ZOOM = 13.5
+const SMOOTH_IDLE_MIN_ZOOM = 15
 const GROUP_MIN_ZOOM = 13
-const FOCUS_MIN_ZOOM_MOBILE = 15
-const FOCUS_MIN_ZOOM_WIDE = 14.5
 const PAIR_FRAME_MIN_METERS = 40
 const PAIR_FRAME_MAX_METERS = 4000
 const PAIR_FRAME_MARGIN_RATIO = 0.25
@@ -349,7 +408,8 @@ const LOCATION_SHADOW_ALPHA = 0.24
 const MARKER_RADIUS = 8
 const AREA_RADIUS_PIXELS = 160
 const AREA_REPORT_MS = 200
-const MIN_AREA_RADIUS = 150
+const AREA_GESTURE_SHEET_MS = 500
+const MIN_AREA_RADIUS = 400
 const MAX_AREA_RADIUS = 1000
 const STOP_TILE_ZOOM = 13
 const CLOCK_TICK_MS = 15_000
@@ -358,6 +418,7 @@ const METERS_PER_DEGREE = 111_320
 const TILE_SIZE = 512
 const WIDE_MIN_WIDTH = 640
 const SHEET_HEIGHT_RATIO = 0.5
+const FOLDED_SHEET_PADDING = 180
 const STOP_RADIUS = 6.5
 const HUB_RADIUS = 7
 const HUB_CORNER_RADIUS = 3
@@ -370,6 +431,7 @@ const FAINT_STOP_OPACITY = 0.6
 const STOP_FONT_SIZE = 12
 const STOP_PADDING_X = 6.5
 const STOP_PADDING_Y = 4
+const STOP_HALF_HEIGHT = STOP_FONT_SIZE / 2 + STOP_PADDING_Y
 const STOP_NAME_SIZE = 14
 const STOP_NAME_GAP_PIXELS = 2
 const STOP_BORDER_WIDTH = 1.5
@@ -504,6 +566,9 @@ const mixColor = (a: Color, b: Color, amount: number): Color => [
   Math.round(a[1] + (b[1] - a[1]) * amount),
   Math.round(a[2] + (b[2] - a[2]) * amount)
 ]
+const DARK_STOP_MODE_COLORS: Record<string, Color> = Object.fromEntries(
+  Object.entries(MODE_COLORS).map(([mode, color]) => [mode, mixColor(DARK_STOP_COLORS.border, color, DARK_STOP_MODE_MIX)])
+)
 
 const speedKmh = (vehicle: Vehicle) =>
   vehicle.speed === null ? null : Math.round(vehicle.speed * KMH_PER_METERS_PER_SECOND)
@@ -556,10 +621,11 @@ const decodeDeltaShape = (bytes: Uint8Array, start: number, end: number): Shape 
   return { coordinates, distances }
 }
 
-const slideToZero = (item: Sliding, now: number, isResuming: boolean): boolean => {
-  if (item.bundleKey === "" && item.offset[0] === 0 && item.offset[1] === 0) return false
-  if (item.bundleKey !== "") {
-    item.bundleKey = ""
+const slideToZero = (item: Placed, now: number, isResuming: boolean): boolean => {
+  if (item.bundleId === 0 && item.offset[0] === 0 && item.offset[1] === 0) return false
+  if (item.bundleId !== 0) {
+    item.bundleId = 0
+    item.bundleSize = 0
     item.bundleIndex = 0
     item.slideFrom[0] = item.offset[0]
     item.slideFrom[1] = item.offset[1]
@@ -594,26 +660,55 @@ const tileBoundsFeature = (key: string, kind: "detail" | "regional" | "wide") =>
   }
 }
 
-const tileKeys = (west: number, south: number, east: number, north: number, zoom: number, margin: number) => {
+interface TileRange {
+  zoom: number
+  minX: number
+  maxX: number
+  minY: number
+  maxY: number
+  keys: Array<string>
+}
+
+const emptyTileRange = (): TileRange => ({ zoom: -1, minX: 0, maxX: -1, minY: 0, maxY: -1, keys: [] })
+
+const updateTileRange = (
+  range: TileRange,
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+  zoom: number,
+  margin: number
+): boolean => {
   const scale = 2 ** zoom
-  const clamp = (value: number) => Math.max(0, Math.min(scale - 1, value))
-  const tileX = (lon: number) => Math.floor((lon + 180) / 360 * scale)
-  const tileY = (lat: number) => {
-    const clampedLat = Math.max(-85.0511, Math.min(85.0511, lat))
-    const radians = clampedLat * Math.PI / 180
-    return Math.floor((1 - Math.log(Math.tan(radians) + 1 / Math.cos(radians)) / Math.PI) / 2 * scale)
-  }
-  const minX = clamp(tileX(west) - margin)
-  const maxX = clamp(tileX(east) + margin)
-  const minY = clamp(tileY(north) - margin)
-  const maxY = clamp(tileY(south) + margin)
+  const northLat = Math.max(-85.0511, Math.min(85.0511, north)) * Math.PI / 180
+  const southLat = Math.max(-85.0511, Math.min(85.0511, south)) * Math.PI / 180
+  const northY = Math.floor((1 - Math.log(Math.tan(northLat) + 1 / Math.cos(northLat)) / Math.PI) / 2 * scale)
+  const southY = Math.floor((1 - Math.log(Math.tan(southLat) + 1 / Math.cos(southLat)) / Math.PI) / 2 * scale)
+  const minX = Math.max(0, Math.min(scale - 1, Math.floor((west + 180) / 360 * scale) - margin))
+  const maxX = Math.max(0, Math.min(scale - 1, Math.floor((east + 180) / 360 * scale) + margin))
+  const minY = Math.max(0, Math.min(scale - 1, northY - margin))
+  const maxY = Math.max(0, Math.min(scale - 1, southY + margin))
+  if (zoom === range.zoom && minX === range.minX && maxX === range.maxX && minY === range.minY && maxY === range.maxY) return false
   const keys: Array<string> = []
   for (let x = minX; x <= maxX; x++) {
     for (let y = minY; y <= maxY; y++) {
       keys.push(`${zoom}/${x}/${y}`)
     }
   }
-  return keys
+  range.zoom = zoom
+  range.minX = minX
+  range.maxX = maxX
+  range.minY = minY
+  range.maxY = maxY
+  range.keys = keys
+  return true
+}
+
+const tileKeys = (west: number, south: number, east: number, north: number, zoom: number, margin: number) => {
+  const range = emptyTileRange()
+  updateTileRange(range, west, south, east, north, zoom, margin)
+  return range.keys
 }
 
 const regionalOverviewTiles = (west: number, south: number, east: number, north: number, radiusMeters: number) => {
@@ -672,231 +767,292 @@ const cubicBezier = (x1: number, y1: number, x2: number, y2: number) => {
 
 const easeSlide = cubicBezier(0.32, 0.72, 0, 1)
 
-const groupOverlapping = <P extends Placement>(placements: ReadonlyArray<P>, wasLinked: ReadonlySet<string>) => {
-  const count = placements.length
-  if (count === 0) return { groups: [] as Array<Array<P>>, linked: new Set<string>() }
-  if (count === 1) return { groups: [[placements[0]!]], linked: new Set<string>() }
-  const parents = new Int32Array(count)
-  const byX = new Array<number>(count)
-  let widest = 0
-  for (let i = 0; i < count; i++) {
-    parents[i] = i
-    byX[i] = i
-    const hw = placements[i]!.halfWidth
-    if (hw > widest) widest = hw
+const BOX_CELL_PIXELS = 64
+const BOX_GRID_RADIUS = 48
+const BOX_GRID_SIDE = BOX_GRID_RADIUS * 2 + 1
+
+const boxCell = (pixels: number) =>
+  Math.max(0, Math.min(BOX_GRID_SIDE - 1, Math.floor(pixels / BOX_CELL_PIXELS) + BOX_GRID_RADIUS))
+
+class BoxGrid {
+  private readonly heads = new Int32Array(BOX_GRID_SIDE * BOX_GRID_SIDE)
+  private readonly stamps = new Uint32Array(BOX_GRID_SIDE * BOX_GRID_SIDE)
+  private stamp = 1
+  private readonly bounds: Array<number> = []
+  private boxCount = 0
+  private readonly entryBoxes: Array<number> = []
+  private readonly entryNext: Array<number> = []
+  private entryCount = 0
+
+  clear() {
+    this.stamp++
+    this.boxCount = 0
+    this.entryCount = 0
   }
-  const root = (index: number): number => {
-    let r = index
-    while (parents[r] !== r) r = parents[r]!
-    while (parents[index] !== r) {
-      const next = parents[index]!
-      parents[index] = r
-      index = next
-    }
-    return r
-  }
-  byX.sort((a, b) => placements[a]!.x - placements[b]!.x)
-  const linked = new Set<string>()
-  for (let order = 0; order < count; order++) {
-    const i = byX[order]!
-    const a = placements[i]!
-    const reach = a.x + a.halfWidth + widest + BUNDLE_SPLIT_GAP_PIXELS
-    for (let next = order + 1; next < count; next++) {
-      const j = byX[next]!
-      const b = placements[j]!
-      if (b.x >= reach) break
-      if (b.x - a.x >= a.halfWidth + b.halfWidth + BUNDLE_SPLIT_GAP_PIXELS) continue
-      if (Math.abs(a.y - b.y) >= a.halfHeight + b.halfHeight + BUNDLE_SPLIT_GAP_PIXELS) continue
-      const key = a.id < b.id ? `${a.id} ${b.id}` : `${b.id} ${a.id}`
-      const gap = wasLinked.has(key) ? BUNDLE_SPLIT_GAP_PIXELS : 0
-      const isOverlapping = Math.abs(a.x - b.x) < a.halfWidth + b.halfWidth + gap &&
-        Math.abs(a.y - b.y) < a.halfHeight + b.halfHeight + gap
-      if (!isOverlapping) continue
-      linked.add(key)
-      parents[root(i)] = root(j)
+
+  add(left: number, right: number, top: number, bottom: number) {
+    const box = this.boxCount++ * 4
+    this.bounds[box] = left
+    this.bounds[box + 1] = right
+    this.bounds[box + 2] = top
+    this.bounds[box + 3] = bottom
+    for (let cx = boxCell(left); cx <= boxCell(right); cx++) {
+      for (let cy = boxCell(top); cy <= boxCell(bottom); cy++) {
+        const cell = cx * BOX_GRID_SIDE + cy
+        const entry = this.entryCount++
+        this.entryBoxes[entry] = box
+        this.entryNext[entry] = this.stamps[cell] === this.stamp ? this.heads[cell]! : -1
+        this.stamps[cell] = this.stamp
+        this.heads[cell] = entry
+      }
     }
   }
-  const groups = new Map<number, Array<P>>()
-  for (let index = 0; index < count; index++) {
-    const r = root(index)
-    const group = groups.get(r)
-    if (group === undefined) groups.set(r, [placements[index]!])
-    else group.push(placements[index]!)
+
+  overlaps(left: number, right: number, top: number, bottom: number) {
+    const { bounds } = this
+    for (let cx = boxCell(left); cx <= boxCell(right); cx++) {
+      for (let cy = boxCell(top); cy <= boxCell(bottom); cy++) {
+        const cell = cx * BOX_GRID_SIDE + cy
+        if (this.stamps[cell] !== this.stamp) continue
+        for (let entry = this.heads[cell]!; entry !== -1; entry = this.entryNext[entry]!) {
+          const box = this.entryBoxes[entry]!
+          if (left < bounds[box + 1]! && bounds[box]! < right && top < bounds[box + 3]! && bounds[box + 2]! < bottom) return true
+        }
+      }
+    }
+    return false
   }
-  return { groups: [...groups.values()], linked }
+}
+
+const rootOf = <T extends Placed>(item: T): T => {
+  let root: Placed = item
+  while (root.groupParent !== root) root = root.groupParent!
+  let current: Placed = item
+  while (current.groupParent !== root) {
+    const next = current.groupParent!
+    current.groupParent = root
+    current = next
+  }
+  return root as T
+}
+
+const byScreenX = (a: Placed, b: Placed) => a.x - b.x
+
+class Bundles<T extends Placed> {
+  readonly placed = new ScratchList<T>()
+  readonly grouped = new ScratchList<T>()
+  readonly roots = new ScratchList<T>()
+  private readonly sweep = new ScratchList<T>()
+  private stamp = 0
+
+  group(isLinking: boolean) {
+    const { placed, grouped, roots } = this
+    for (let i = 0; i < placed.count; i++) {
+      const item = placed.items[i]!
+      item.groupParent = item
+      item.groupSize = 0
+    }
+    if (isLinking) this.link()
+    roots.clear()
+    grouped.clear()
+    for (let i = 0; i < placed.count; i++) {
+      const item = placed.items[i]!
+      const root = rootOf(item)
+      if (root.groupSize === 0) roots.add(root)
+      root.groupSize++
+      grouped.add(item)
+    }
+    let start = 0
+    for (let r = 0; r < roots.count; r++) {
+      const root = roots.items[r]!
+      root.groupStart = start
+      root.groupEnd = start
+      start += root.groupSize
+    }
+    for (let i = 0; i < placed.count; i++) {
+      const item = placed.items[i]!
+      grouped.items[rootOf(item).groupEnd++] = item
+    }
+  }
+
+  private link() {
+    const { placed, sweep } = this
+    this.stamp++
+    for (let i = 0; i < placed.count; i++) {
+      const item = placed.items[i]!
+      item.sweepStamp = this.stamp
+      if (item.isInSweep) continue
+      item.isInSweep = true
+      sweep.add(item)
+    }
+    let kept = 0
+    let widest = 0
+    for (let i = 0; i < sweep.count; i++) {
+      const item = sweep.items[i]!
+      if (item.sweepStamp !== this.stamp) {
+        item.isInSweep = false
+        continue
+      }
+      sweep.items[kept++] = item
+      if (item.halfWidth > widest) widest = item.halfWidth
+    }
+    sweep.count = kept
+    sortSlice(sweep.items, 0, kept, byScreenX)
+    for (let i = 0; i < kept; i++) {
+      const a = sweep.items[i]!
+      const reach = a.x + a.halfWidth + widest + BUNDLE_SPLIT_GAP_PIXELS
+      for (let j = i + 1; j < kept; j++) {
+        const b = sweep.items[j]!
+        if (b.x >= reach) break
+        if (b.x - a.x >= a.halfWidth + b.halfWidth + BUNDLE_SPLIT_GAP_PIXELS) continue
+        if (Math.abs(a.y - b.y) >= a.halfHeight + b.halfHeight + BUNDLE_SPLIT_GAP_PIXELS) continue
+        const gap = a.bundleId !== 0 && a.bundleId === b.bundleId ? BUNDLE_SPLIT_GAP_PIXELS : 0
+        const isOverlapping = Math.abs(a.x - b.x) < a.halfWidth + b.halfWidth + gap &&
+          Math.abs(a.y - b.y) < a.halfHeight + b.halfHeight + gap
+        if (isOverlapping) rootOf(a).groupParent = rootOf(b)
+      }
+    }
+  }
 }
 
 const STOP_LABEL_PRIORITY: Record<string, number> = { train: 5, metro: 4, tram: 3, ferry: 2, bus: 1 }
 
-const arrangeStopBundles = (groups: ReadonlyArray<ReadonlyArray<StopPlacement>>, now: number, isResuming: boolean) => {
-  const arranged: Array<ReadonlyArray<StopPlacement>> = []
-  let hasActiveStopSlide = false
-  for (const group of groups) {
-    if (group.length === 1) {
-      const placement = group[0]!
-      if (slideToZero(placement.item, now, isResuming)) hasActiveStopSlide = true
-      arranged.push(group)
-      continue
-    }
-    const groupKey = group.map((placement) => placement.id).sort().join(",")
-    const isSameBundle = group.every((placement) => placement.item.bundleKey === groupKey)
-    const byPlace = new Map<string, Array<StopPlacement>>()
-    for (let i = 0; i < group.length; i++) {
-      const p = group[i]!
-      let list = byPlace.get(p.item.place)
-      if (list === undefined) {
-        list = []
-        byPlace.set(p.item.place, list)
-      }
-      list.push(p)
-    }
-    const placeGroups = [...byPlace.entries()].map(([place, members]) => {
-      const sortedMembers = isSameBundle
-        ? [...members].sort((a, b) => a.item.bundleIndex - b.item.bundleIndex)
-        : [...members].sort((a, b) => a.x + a.item.offset[0] - (b.x + b.item.offset[0]) || a.id.localeCompare(b.id))
-      let avgY = 0
-      let avgX = 0
-      let minIndex = Infinity
-      for (let i = 0; i < sortedMembers.length; i++) {
-        const m = sortedMembers[i]!
-        avgY += m.y
-        avgX += m.x
-        if (m.item.bundleIndex < minIndex) minIndex = m.item.bundleIndex
-      }
-      return { place, members: sortedMembers, avgY: avgY / sortedMembers.length, avgX: avgX / sortedMembers.length, minIndex }
-    })
-    if (isSameBundle) {
-      placeGroups.sort((a, b) => a.minIndex - b.minIndex)
-    } else {
-      placeGroups.sort((a, b) => a.avgY - b.avgY || a.avgX - b.avgX || a.place.localeCompare(b.place))
-    }
+let nextBundleId = 1
 
-    const rows: Array<Array<StopPlacement>> = []
-    const sorted: Array<StopPlacement> = []
-    for (let gIdx = 0; gIdx < placeGroups.length; gIdx++) {
-      const members = placeGroups[gIdx]!.members
-      for (let start = 0; start < members.length; start += BUNDLE_ROW_LENGTH) {
-        const row = members.slice(start, start + BUNDLE_ROW_LENGTH)
-        rows.push(row)
-        for (let i = 0; i < row.length; i++) sorted.push(row[i]!)
-      }
-    }
+const byBundleIndex = (a: Placed, b: Placed) => a.bundleIndex - b.bundleIndex
 
-    let sumX = 0
-    let sumY = 0
-    let maxHalfHeight = 0
-    for (let i = 0; i < sorted.length; i++) {
-      const p = sorted[i]!
-      sumX += p.x
-      sumY += p.y
-      if (p.halfHeight > maxHalfHeight) maxHalfHeight = p.halfHeight
-    }
-    const centerX = sumX / sorted.length
-    const centerY = sumY / sorted.length
-    const rowHeight = maxHalfHeight * 2 + BUNDLE_GAP_PIXELS
-    const rowCount = rows.length
+const byVehiclePosition = (a: TrackedVehicle, b: TrackedVehicle) =>
+  a.x + a.offset[0] - (b.x + b.offset[0]) || a.vehicle.id.localeCompare(b.vehicle.id)
 
-    let flatIndex = 0
-    for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
-      const row = rows[rowIndex]!
-      let widthSum = 0
-      for (let i = 0; i < row.length; i++) widthSum += row[i]!.halfWidth
-      let left = centerX - widthSum - (row.length - 1) * BUNDLE_GAP_PIXELS / 2
-      const rowY = centerY + (rowIndex - (rowCount - 1) / 2) * rowHeight
-      for (let i = 0; i < row.length; i++) {
-        const placement = row[i]!
-        const { item, x, y, halfWidth } = placement
-        const index = flatIndex++
-        const targetX = left + halfWidth - x
-        const targetY = rowY - y
-        left += halfWidth * 2 + BUNDLE_GAP_PIXELS
-        if (groupKey !== item.bundleKey || index !== item.bundleIndex) {
-          item.bundleKey = groupKey
-          item.bundleIndex = index
-          item.slideFrom[0] = item.offset[0]
-          item.slideFrom[1] = item.offset[1]
-          item.slideStartedAt = now
-        }
-        const progress = Math.min(1, (now - item.slideStartedAt) / BUNDLE_SLIDE_MS)
-        const eased = isResuming || progress === 1 ? 1 : easeSlide(progress)
-        const nextX = item.slideFrom[0] + (targetX - item.slideFrom[0]) * eased
-        const nextY = item.slideFrom[1] + (targetY - item.slideFrom[1]) * eased
-        const moved = Math.abs(nextX - item.offset[0]) > 0.02 || Math.abs(nextY - item.offset[1]) > 0.02
-        if (moved || progress < 1) {
-          item.offset[0] = nextX
-          item.offset[1] = nextY
-          hasActiveStopSlide = true
-        }
-      }
-    }
-    arranged.push(sorted)
+const byPlaceBundleIndex = (a: TrackedStop, b: TrackedStop) =>
+  a.placeMinIndex - b.placeMinIndex || a.bundleIndex - b.bundleIndex
+
+const byPlacePosition = (a: TrackedStop, b: TrackedStop) =>
+  a.placeAvgY - b.placeAvgY ||
+  a.placeAvgX - b.placeAvgX ||
+  a.place.localeCompare(b.place) ||
+  a.x + a.offset[0] - (b.x + b.offset[0]) ||
+  a.stop.id.localeCompare(b.stop.id)
+
+const isSameBundle = (members: ReadonlyArray<Placed>, start: number, end: number) => {
+  const first = members[start]!
+  if (first.bundleId === 0 || first.bundleSize !== end - start) return false
+  for (let i = start + 1; i < end; i++) {
+    if (members[i]!.bundleId !== first.bundleId) return false
   }
-  return { arranged, hasActiveStopSlide }
+  return true
 }
 
-const arrangeVehicleBundles = (
-  groups: ReadonlyArray<ReadonlyArray<VehiclePlacement>>,
+const layOutBundle = (
+  members: ReadonlyArray<Placed>,
+  start: number,
+  end: number,
+  bundleId: number,
   now: number,
   isResuming: boolean
-): Array<ReadonlyArray<VehiclePlacement>> => {
-  const arranged: Array<ReadonlyArray<VehiclePlacement>> = []
-  for (const group of groups) {
-    if (group.length === 1) {
-      slideToZero(group[0]!.item, now, isResuming)
-      arranged.push(group)
-      continue
+) => {
+  const size = end - start
+  let sumX = 0
+  let sumY = 0
+  let maxHalfHeight = 0
+  let rowCount = 0
+  for (let i = start; i < end; i++) {
+    const member = members[i]!
+    sumX += member.x
+    sumY += member.y
+    if (member.halfHeight > maxHalfHeight) maxHalfHeight = member.halfHeight
+    if (member.isRowStart) rowCount++
+  }
+  const centerX = sumX / size
+  const centerY = sumY / size
+  const rowHeight = maxHalfHeight * 2 + BUNDLE_GAP_PIXELS
+  let hasActiveSlide = false
+  let rowIndex = -1
+  let left = 0
+  let rowY = 0
+  for (let i = start; i < end; i++) {
+    const member = members[i]!
+    if (member.isRowStart) {
+      rowIndex++
+      let rowEnd = i + 1
+      while (rowEnd < end && !members[rowEnd]!.isRowStart) rowEnd++
+      let widthSum = 0
+      for (let k = i; k < rowEnd; k++) widthSum += members[k]!.halfWidth
+      left = centerX - widthSum - (rowEnd - i - 1) * BUNDLE_GAP_PIXELS / 2
+      rowY = centerY + (rowIndex - (rowCount - 1) / 2) * rowHeight
     }
-    const groupKey = group.map((placement) => placement.id).sort().join(",")
-    const isSameBundle = group.every((placement) => placement.item.bundleKey === groupKey)
-    const sorted = isSameBundle
-      ? [...group].sort((a, b) => a.item.bundleIndex - b.item.bundleIndex)
-      : [...group].sort((a, b) => a.x + a.item.offset[0] - (b.x + b.item.offset[0]) || a.id.localeCompare(b.id))
+    const index = i - start
+    const targetX = left + member.halfWidth - member.x
+    const targetY = rowY - member.y
+    left += member.halfWidth * 2 + BUNDLE_GAP_PIXELS
+    if (bundleId !== member.bundleId || index !== member.bundleIndex) {
+      member.bundleId = bundleId
+      member.bundleSize = size
+      member.bundleIndex = index
+      member.slideFrom[0] = member.offset[0]
+      member.slideFrom[1] = member.offset[1]
+      member.slideStartedAt = now
+    }
+    const progress = Math.min(1, (now - member.slideStartedAt) / BUNDLE_SLIDE_MS)
+    const eased = isResuming || progress === 1 ? 1 : easeSlide(progress)
+    const nextX = member.slideFrom[0] + (targetX - member.slideFrom[0]) * eased
+    const nextY = member.slideFrom[1] + (targetY - member.slideFrom[1]) * eased
+    if (progress < 1 || Math.abs(nextX - member.offset[0]) > 0.02 || Math.abs(nextY - member.offset[1]) > 0.02) {
+      hasActiveSlide = true
+    }
+    member.offset[0] = nextX
+    member.offset[1] = nextY
+  }
+  return hasActiveSlide
+}
 
+const arrangeVehicleBundle = (members: Array<TrackedVehicle>, start: number, end: number, now: number, isResuming: boolean) => {
+  if (end - start === 1) {
+    slideToZero(members[start]!, now, isResuming)
+    return
+  }
+  const isKept = isSameBundle(members, start, end)
+  const bundleId = isKept ? members[start]!.bundleId : nextBundleId++
+  sortSlice(members, start, end, isKept ? byBundleIndex : byVehiclePosition)
+  for (let i = start; i < end; i++) members[i]!.isRowStart = (i - start) % BUNDLE_ROW_LENGTH === 0
+  layOutBundle(members, start, end, bundleId, now, isResuming)
+}
+
+const arrangeStopBundle = (members: Array<TrackedStop>, start: number, end: number, now: number, isResuming: boolean) => {
+  if (end - start === 1) return slideToZero(members[start]!, now, isResuming)
+  const isKept = isSameBundle(members, start, end)
+  const bundleId = isKept ? members[start]!.bundleId : nextBundleId++
+  for (let i = start; i < end; i++) members[i]!.placeMinIndex = -1
+  for (let i = start; i < end; i++) {
+    if (members[i]!.placeMinIndex >= 0) continue
+    const place = members[i]!.place
     let sumX = 0
     let sumY = 0
-    let maxHalfHeight = 0
-    for (let i = 0; i < sorted.length; i++) {
-      const p = sorted[i]!
-      sumX += p.x
-      sumY += p.y
-      if (p.halfHeight > maxHalfHeight) maxHalfHeight = p.halfHeight
+    let count = 0
+    let minIndex = Infinity
+    for (let k = i; k < end; k++) {
+      const member = members[k]!
+      if (member.place !== place) continue
+      sumX += member.x
+      sumY += member.y
+      count++
+      if (member.bundleIndex < minIndex) minIndex = member.bundleIndex
     }
-    const centerX = sumX / sorted.length
-    const centerY = sumY / sorted.length
-    const rowHeight = maxHalfHeight * 2 + BUNDLE_GAP_PIXELS
-    const rowCount = Math.ceil(sorted.length / BUNDLE_ROW_LENGTH)
-    const rowLefts = new Array<number>(rowCount)
-    for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
-      const start = rowIndex * BUNDLE_ROW_LENGTH
-      const end = Math.min(sorted.length, start + BUNDLE_ROW_LENGTH)
-      let widthSum = 0
-      for (let i = start; i < end; i++) widthSum += sorted[i]!.halfWidth
-      rowLefts[rowIndex] = centerX - widthSum - (end - start - 1) * BUNDLE_GAP_PIXELS / 2
+    for (let k = i; k < end; k++) {
+      const member = members[k]!
+      if (member.place !== place) continue
+      member.placeAvgX = sumX / count
+      member.placeAvgY = sumY / count
+      member.placeMinIndex = minIndex
     }
-
-    for (let index = 0; index < sorted.length; index++) {
-      const placement = sorted[index]!
-      const { item, x, y, halfWidth } = placement
-      const rowIndex = Math.floor(index / BUNDLE_ROW_LENGTH)
-      const left = rowLefts[rowIndex]!
-      rowLefts[rowIndex] = left + halfWidth * 2 + BUNDLE_GAP_PIXELS
-      const targetX = left + halfWidth - x
-      const targetY = centerY + (rowIndex - (rowCount - 1) / 2) * rowHeight - y
-      if (groupKey !== item.bundleKey || index !== item.bundleIndex) {
-        item.bundleKey = groupKey
-        item.bundleIndex = index
-        item.slideFrom[0] = item.offset[0]
-        item.slideFrom[1] = item.offset[1]
-        item.slideStartedAt = now
-      }
-      const progress = Math.min(1, (now - item.slideStartedAt) / BUNDLE_SLIDE_MS)
-      const eased = isResuming || progress === 1 ? 1 : easeSlide(progress)
-      item.offset[0] = item.slideFrom[0] + (targetX - item.slideFrom[0]) * eased
-      item.offset[1] = item.slideFrom[1] + (targetY - item.slideFrom[1]) * eased
-    }
-    arranged.push(sorted)
   }
-  return arranged
+  sortSlice(members, start, end, isKept ? byPlaceBundleIndex : byPlacePosition)
+  let placeStart = start
+  for (let i = start; i < end; i++) {
+    if (i > start && members[i]!.place !== members[i - 1]!.place) placeStart = i
+    members[i]!.isRowStart = (i - placeStart) % BUNDLE_ROW_LENGTH === 0
+  }
+  return layOutBundle(members, start, end, bundleId, now, isResuming)
 }
 
 export const ShowVehicles = Mount.makeStream(
@@ -920,10 +1076,12 @@ export const ShowVehicles = Mount.makeStream(
         id: Schema.String,
         key: Schema.String
       })),
+      isSheetFolded: Schema.Boolean,
       locateCount: Schema.Number,
       isDebugOpen: Schema.Boolean,
       isShowingDebugTiles: Schema.Boolean,
       debugResetCount: Schema.Number,
+      debugReconnectCount: Schema.Number,
       debugJump: Schema.NullOr(Schema.Struct({ place: Schema.String, count: Schema.Number }))
     }
   },
@@ -932,29 +1090,67 @@ export const ShowVehicles = Mount.makeStream(
       const styleUrl = `https://tiles.openfreemap.org/styles/${MAP_STYLE}`
       let initialLightColors: Record<string, Record<string, unknown>> | null = null
       let initialStyle: string | maplibregl.StyleSpecification = styleUrl
-      if (MAP_STYLE === "positron") {
-        const fetched = yield* Effect.tryPromise(() =>
-          fetch(styleUrl).then((r) => (r.ok ? (r.json() as Promise<maplibregl.StyleSpecification>) : Promise.reject()))
-        ).pipe(Effect.option)
-        if (fetched._tag === "Some" && Array.isArray(fetched.value.layers)) {
-          const spec = fetched.value
-          const savedLight: Record<string, Record<string, unknown>> = {}
-          for (const layer of spec.layers) {
-            if (layer.id === "highway_minor" && "paint" in layer && layer.paint !== undefined) {
-              ;(layer.paint as Record<string, unknown>)["line-color"] = "hsl(0, 0%, 80%)"
+      const fetched = yield* Effect.tryPromise(() =>
+        fetch(styleUrl).then((r) => (r.ok ? (r.json() as Promise<maplibregl.StyleSpecification>) : Promise.reject()))
+      ).pipe(Effect.option)
+      if (fetched._tag === "Some" && Array.isArray(fetched.value.layers)) {
+        const spec = fetched.value
+        const isPositron = MAP_STYLE === "positron"
+        const zoomRanges: Record<string, readonly [number, number]> = {
+          building: [13, 24],
+          ...(isPositron
+            ? {
+              highway_major_subtle: [0, 8],
+              highway_major_casing: [8, 24],
+              highway_major_inner: [8, 24],
+              railway: [10, 24],
+              railway_dashline: [10, 24],
+              highway_path: [16, 24]
             }
-            const darkPaint = DARK_MAP_COLORS[layer.id]
-            if (darkPaint !== undefined) {
-              const paint = ((layer as { paint?: Record<string, unknown> }).paint ??= {})
-              savedLight[layer.id] = Object.fromEntries(Object.keys(darkPaint).map((k) => [k, paint[k]]))
-              if (darkScheme.matches) {
-                for (const [k, v] of Object.entries(darkPaint)) paint[k] = v
-              }
+            : {})
+        }
+        const savedLight: Record<string, Record<string, unknown>> = {}
+        spec.layers = spec.layers.filter((layer) => layer.type !== "fill-extrusion")
+        for (const layer of spec.layers) {
+          const zoomRange = zoomRanges[layer.id]
+          if (zoomRange !== undefined) {
+            layer.minzoom = zoomRange[0]
+            layer.maxzoom = zoomRange[1]
+          }
+          if (layer.type === "symbol" && layer["source-layer"] === "poi") {
+            layer.filter = [
+              "all",
+              (layer.filter ?? true) as ExpressionSpecification,
+              ["!", ["match", ["get", "subclass"], TILE_STOP_KINDS, true, false]]
+            ]
+          }
+          if (!isPositron) continue
+          if (layer.type === "line" && (layer.id === "highway_minor" || layer.id === "highway_path")) {
+            layer.filter = [
+              "all",
+              (layer.filter ?? true) as ExpressionSpecification,
+              ["!=", ["get", "brunnel"], "tunnel"],
+              ["!=", ["get", "service"], "parking_aisle"]
+            ]
+          }
+          if (layer.type === "line" && layer.id === "highway_minor") {
+            layer.paint = {
+              ...layer.paint,
+              "line-color": "hsl(0, 0%, 80%)",
+              "line-width": ["interpolate", ["exponential", 1.55], ["zoom"], 13, 0.8, 15, 2, 20, 20]
             }
           }
-          initialLightColors = savedLight
-          initialStyle = spec
+          const darkPaint = DARK_MAP_COLORS[layer.id]
+          if (darkPaint !== undefined) {
+            const paint = ((layer as { paint?: Record<string, unknown> }).paint ??= {})
+            savedLight[layer.id] = Object.fromEntries(Object.keys(darkPaint).map((k) => [k, paint[k]]))
+            if (darkScheme.matches) {
+              for (const [k, v] of Object.entries(darkPaint)) paint[k] = v
+            }
+          }
         }
+        initialLightColors = savedLight
+        initialStyle = spec
       }
       const map = yield* Effect.acquireRelease(
         Effect.sync(() =>
@@ -966,6 +1162,7 @@ export const ShowVehicles = Mount.makeStream(
             maxPitch: 0,
             renderWorldCopies: false,
             pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+            validateStyle: false,
             attributionControl: false
           })
         ),
@@ -976,45 +1173,6 @@ export const ShowVehicles = Mount.makeStream(
         map.once("load", () => resume(Effect.void))
       })
       node.querySelector(".maplibregl-ctrl-attrib")?.classList.remove("maplibregl-compact-show")
-
-      for (const layer of map.getStyle().layers) {
-        if (layer.type === "fill-extrusion") {
-          map.removeLayer(layer.id)
-          continue
-        }
-        if (layer.type !== "symbol" || layer["source-layer"] !== "poi") continue
-        map.setFilter(layer.id, [
-          "all",
-          (layer.filter ?? true) as ExpressionSpecification,
-          ["!", ["match", ["get", "subclass"], TILE_STOP_KINDS, true, false]]
-        ])
-      }
-
-      if (map.getLayer("building") !== undefined) map.setLayerZoomRange("building", 13, 24)
-      if (MAP_STYLE === "positron") {
-        const zoomRanges: ReadonlyArray<readonly [string, number, number]> = [
-          ["highway_major_subtle", 0, 8],
-          ["highway_major_casing", 8, 24],
-          ["highway_major_inner", 8, 24],
-          ["railway", 10, 24],
-          ["railway_dashline", 10, 24],
-          ["highway_path", 16, 24]
-        ]
-        for (const [id, minZ, maxZ] of zoomRanges) {
-          if (map.getLayer(id) !== undefined) map.setLayerZoomRange(id, minZ, maxZ)
-        }
-        for (const id of ["highway_minor", "highway_path"]) {
-          if (map.getLayer(id) !== undefined) {
-            map.setFilter(id, ["all", (map.getFilter(id) ?? true) as ExpressionSpecification, ["!=", ["get", "brunnel"], "tunnel"], ["!=", ["get", "service"], "parking_aisle"]])
-          }
-        }
-        if (map.getLayer("highway_minor") !== undefined) {
-          if (initialLightColors === null) {
-            map.setPaintProperty("highway_minor", "line-color", "hsl(0, 0%, 80%)")
-          }
-          map.setPaintProperty("highway_minor", "line-width", ["interpolate", ["exponential", 1.55], ["zoom"], 13, 0.8, 15, 2, 20, 20])
-        }
-      }
 
       const lightMapColors = initialLightColors ?? Object.fromEntries(
         Object.entries(MAP_STYLE === "positron" ? DARK_MAP_COLORS : {})
@@ -1152,48 +1310,61 @@ export const ShowVehicles = Mount.makeStream(
         source: "selected-route",
         layout: { "line-join": "round", "line-cap": "round" },
         paint: {
-          "line-color": ["get", "color"],
           "line-width": 6
-        }
-      })
-      map.addSource("debug-tiles", { type: "geojson", data: { type: "FeatureCollection", features: [] } })
-      map.addLayer({
-        id: "debug-tiles",
-        type: "line",
-        source: "debug-tiles",
-        paint: {
-          "line-color": ["match", ["get", "kind"], "detail", "#0a84ff", "regional", "#ff9f0a", "#af52de"],
-          "line-width": ["match", ["get", "kind"], "detail", 1.5, 2],
-          "line-opacity": 0.7
         }
       })
 
       let mapWidth = node.clientWidth || 1
       let mapHeight = node.clientHeight || 1
       let padBottom = 0
+      let isCameraStale = true
       const fitPadding = () => {
         mapWidth = node.clientWidth || 1
         mapHeight = node.clientHeight || 1
         const isWide = mapWidth >= WIDE_MIN_WIDTH
-        padBottom = isWide ? 0 : mapHeight * SHEET_HEIGHT_RATIO
-        map.setPadding({ top: 0, right: 0, bottom: padBottom, left: 0 })
+        padBottom = isWide ? 0 : filters.isSheetFolded ? FOLDED_SHEET_PADDING : mapHeight * SHEET_HEIGHT_RATIO
+        isCameraStale = true
       }
-      const getCameraView = (): CameraView => {
+      const cam = {
+        centerWx: 0,
+        centerWy: 0,
+        centerScreenX: 0,
+        centerScreenY: 0,
+        worldSize: 0,
+        cosB: 1,
+        sinB: 0,
+        width: 1,
+        height: 1,
+        dpr: 1
+      }
+      const view = { west: 0, east: 0, south: 0, north: 0, centerLng: 0, centerLat: 0, padBottom: 0 }
+      const updateCamera = () => {
+        if (!isCameraStale) return
+        isCameraStale = false
         const center = map.getCenter()
+        const bounds = map.getBounds()
         const bearingRad = map.getBearing() * Math.PI / 180
-        return {
-          centerWx: worldX(((center.lng + 540) % 360) - 180),
-          centerWy: worldY(center.lat),
-          centerScreenX: mapWidth / 2,
-          centerScreenY: mapHeight / 2 - padBottom / 2,
-          worldSize: TILE_SIZE * 2 ** map.getZoom(),
-          cosB: Math.cos(bearingRad),
-          sinB: Math.sin(bearingRad),
-          width: mapWidth,
-          height: mapHeight,
-          dpr: Math.min(window.devicePixelRatio || 1, 2)
-        }
+        view.west = bounds.getWest()
+        view.east = bounds.getEast()
+        view.south = bounds.getSouth()
+        view.north = bounds.getNorth()
+        view.centerLng = center.lng
+        view.centerLat = center.lat
+        view.padBottom = map.getPadding().bottom ?? 0
+        cam.centerWx = worldX(((center.lng + 540) % 360) - 180)
+        cam.centerWy = worldY(center.lat)
+        cam.centerScreenX = mapWidth / 2
+        cam.centerScreenY = mapHeight / 2 - view.padBottom / 2
+        cam.worldSize = TILE_SIZE * 2 ** map.getZoom()
+        cam.cosB = Math.cos(bearingRad)
+        cam.sinB = Math.sin(bearingRad)
+        cam.width = mapWidth
+        cam.height = mapHeight
+        cam.dpr = Math.min(window.devicePixelRatio || 1, 2)
       }
+      map.on("move", () => {
+        isCameraStale = true
+      })
       const renderer = yield* Effect.acquireRelease(
         Effect.sync(() => new MapRenderer(map.getCanvasContainer())),
         (renderer) => Effect.sync(() => renderer.destroy())
@@ -1203,10 +1374,9 @@ export const ShowVehicles = Mount.makeStream(
       let reportedBearing = 0
       let followLocked = false
       let followTargetZoom: number | null = null
-      const focusMinZoom = () => (mapWidth >= WIDE_MIN_WIDTH ? FOCUS_MIN_ZOOM_WIDE : FOCUS_MIN_ZOOM_MOBILE)
-      const metersBetweenPoints = (a: readonly [number, number], b: readonly [number, number]) => {
-        const cos = Math.cos(((a[1] + b[1]) * 0.5) * Math.PI / 180)
-        return Math.hypot((a[0] - b[0]) * cos, a[1] - b[1]) * METERS_PER_DEGREE
+      const metersBetween = (lonA: number, latA: number, lonB: number, latB: number) => {
+        const cos = Math.cos(((latA + latB) * 0.5) * Math.PI / 180)
+        return Math.hypot((lonA - lonB) * cos, latA - latB) * METERS_PER_DEGREE
       }
       const stopFollowing = () => {
         followLocked = false
@@ -1247,15 +1417,7 @@ export const ShowVehicles = Mount.makeStream(
         const current = myLocation[0]
         if (current === undefined) return
         isLocating = false
-        const card = document.querySelector(".sheet-card")
-        const covered = card === null || node.clientWidth >= WIDE_MIN_WIDTH
-          ? 0
-          : Math.max(0, node.getBoundingClientRect().bottom - card.getBoundingClientRect().top)
-        map.easeTo({
-          center: current.position,
-          zoom: Math.max(map.getZoom(), STOP_NAME_MIN_ZOOM),
-          offset: [0, ((map.getPadding().bottom ?? 0) - covered) / 2]
-        })
+        map.easeTo({ center: current.position, zoom: Math.max(map.getZoom(), STOP_NAME_MIN_ZOOM) })
       }
       const watchLocation = () => {
         if (locationWatch !== null) return
@@ -1287,11 +1449,13 @@ export const ShowVehicles = Mount.makeStream(
       }).catch(() => {})
       let routeStops = new Set(args.routeStopIds)
       let passedStops = new Set(args.passedStopIds)
+      let routeStopIds = args.routeStopIds
+      let passedStopIds = args.passedStopIds
       let stopsVersion = 0
       let focusedId: string | null = null
       let ping: { readonly id: string; readonly startedAt: number } | null = null
-      let selectedStopMarks: Array<{ readonly wx: number; readonly wy: number; readonly ox: number; readonly oy: number; readonly halfW: number; readonly halfH: number }> = []
       const vehicles = new Map<string, TrackedVehicle>()
+      const vehicleList: Array<TrackedVehicle> = []
       type ShapeEntry = Shape | "loading" | "missing"
       const shapes = new Map<string, ShapeEntry>()
       const priorityShapes = new Set<string>()
@@ -1408,6 +1572,36 @@ export const ShowVehicles = Mount.makeStream(
       })
       const debugBuckets: Array<DebugBucket> = Array.from({ length: DEBUG_BUCKETS }, makeBucket)
       let debugStartedAt = performance.now()
+      let slowFrames: Array<{
+        readonly at: number
+        readonly gapMs: number
+        readonly oursMs: number
+        readonly mapMs: number
+        readonly tiles: number
+        readonly domChanges: number
+        readonly textMs: number
+        readonly stopsMs: number
+        readonly camMs: number
+        readonly routeMs: number
+        readonly layoutMs: number
+        readonly isGc: boolean
+      }> = []
+      let frameOursMs = 0
+      let frameMapMs = 0
+      let frameTiles = 0
+      let frameDomChanges = 0
+      let frameTextMs = 0
+      let frameStopsMs = 0
+      let frameCamMs = 0
+      let frameRouteMs = 0
+      let frameLayoutMs = 0
+      let isLayoutPending = false
+      let isGcSeen = false
+      let gcCount = 0
+      let gcCountedSince = performance.now()
+      const gcProbe = new FinalizationRegistry(() => {
+        isGcSeen = true
+      })
       let sessionBytes = 0
       let connectionState: "connecting" | "connected" = "connecting"
       let connectCount = 0
@@ -1437,27 +1631,61 @@ export const ShowVehicles = Mount.makeStream(
       const resetDebugStats = () => {
         debugStartedAt = performance.now()
         sessionBytes = 0
+        slowFrames = []
         for (const bucket of debugBuckets) bucket.slot = -1
       }
 
       let lastDebugTilesKey = ""
       const updateDebugTiles = () => {
-        const isShowing = filters.isDebugOpen && filters.isShowingDebugTiles
-        const key = isShowing ? `${wantedOverviewTier}|${wantedOverviewTiles.join(",")}|${[...wantedTiles].join(",")}` : ""
+        if (!filters.isDebugOpen || !filters.isShowingDebugTiles) {
+          if (lastDebugTilesKey === "") return
+          lastDebugTilesKey = ""
+          map.removeLayer("debug-tiles")
+          map.removeSource("debug-tiles")
+          return
+        }
+        const area = filters.isShowingArea ? areaForSheet : null
+        const areaKey = area === null ? "" : `${area.lon},${area.lat},${area.radius}`
+        const key = `${wantedOverviewTier}|${wantedOverviewTiles.join(",")}|${[...wantedTiles].join(",")}|${areaKey}`
         if (key === lastDebugTilesKey) return
+        if (lastDebugTilesKey === "") {
+          map.addSource("debug-tiles", { type: "geojson", data: { type: "FeatureCollection", features: [] } })
+          map.addLayer({
+            id: "debug-tiles",
+            type: "line",
+            source: "debug-tiles",
+            paint: {
+              "line-color": ["match", ["get", "kind"], "detail", "#0a84ff", "regional", "#ff9f0a", "area", "#30d158", "#af52de"],
+              "line-width": ["match", ["get", "kind"], "detail", 1.5, 2],
+              "line-opacity": 0.7
+            }
+          })
+        }
         lastDebugTilesKey = key
-        const features = isShowing
-          ? [
-            ...wantedOverviewTiles.flatMap((tile) => {
-              const feature = tileBoundsFeature(tile, wantedOverviewTier)
-              return feature === null ? [] : [feature]
-            }),
-            ...[...wantedTiles].flatMap((tile) => {
-              const feature = tileBoundsFeature(tile, "detail")
-              return feature === null ? [] : [feature]
-            })
-          ]
-          : []
+        const features = [
+          ...wantedOverviewTiles.flatMap((tile) => {
+            const feature = tileBoundsFeature(tile, wantedOverviewTier)
+            return feature === null ? [] : [feature]
+          }),
+          ...[...wantedTiles].flatMap((tile) => {
+            const feature = tileBoundsFeature(tile, "detail")
+            return feature === null ? [] : [feature]
+          }),
+          ...(area === null ? [] : [{
+            type: "Feature" as const,
+            geometry: {
+              type: "LineString" as const,
+              coordinates: Array.from({ length: 65 }, (_, index) => {
+                const angle = index / 64 * 2 * Math.PI
+                return [
+                  area.lon + Math.cos(angle) * area.radius / (METERS_PER_DEGREE * Math.cos(area.lat * Math.PI / 180)),
+                  area.lat + Math.sin(angle) * area.radius / METERS_PER_DEGREE
+                ]
+              })
+            },
+            properties: { kind: "area" }
+          }])
+        ]
         map.getSource<GeoJSONSource>("debug-tiles")?.setData({ type: "FeatureCollection", features })
       }
 
@@ -1528,9 +1756,26 @@ export const ShowVehicles = Mount.makeStream(
             liveTrips: latestAreaLines?.length ?? 0,
             cachedShapes: shapes.size,
             cachedStopTiles: stopTiles.size,
-            drawMs: maxDrawMs
+            drawMs: maxDrawMs,
+            gcPerSecond: gcCount * 1000 / Math.max(1, now - gcCountedSince),
+            slowFrames: slowFrames.map((slow) => ({
+              ageSeconds: (now - slow.at) / 1000,
+              gapMs: slow.gapMs,
+              oursMs: slow.oursMs,
+              mapMs: slow.mapMs,
+              tiles: slow.tiles,
+              domChanges: slow.domChanges,
+              textMs: slow.textMs,
+              stopsMs: slow.stopsMs,
+              camMs: slow.camMs,
+              routeMs: slow.routeMs,
+              layoutMs: slow.layoutMs,
+              isGc: slow.isGc
+            }))
           }
         })
+        gcCount = 0
+        gcCountedSince = now
       }
 
       const updateWanted = () => {
@@ -1600,17 +1845,20 @@ export const ShowVehicles = Mount.makeStream(
       }
 
       const trackStop = (stop: Stop, placeName: string, platform: string): TrackedStop => ({
-        offset: [0, 0],
-        bundleKey: "",
-        bundleIndex: 0,
-        slideFrom: [0, 0],
-        slideStartedAt: 0,
+        ...unplaced(),
         stop,
         wx: worldX(stop.lon),
         wy: worldY(stop.lat),
         place: stop.place,
         placeName,
-        platform
+        platform,
+        label: "",
+        relX: 0,
+        relY: 0,
+        consideredAt: 0,
+        placeAvgX: 0,
+        placeAvgY: 0,
+        placeMinIndex: -1
       })
 
       const updateSpecialStops = () => {
@@ -1784,6 +2032,7 @@ export const ShowVehicles = Mount.makeStream(
       let reportedAt = 0
       let pendingReport: ReturnType<typeof setTimeout> | undefined
       let pendingSheetUpdate: ReturnType<typeof setTimeout> | undefined
+      let sheetUpdatedAt = 0
       const currentArea = (): Circle => {
         const center = map.getCenter()
         const metersPerPixel = EARTH_CIRCUMFERENCE_METERS * Math.cos(center.lat * Math.PI / 180) /
@@ -1795,11 +2044,15 @@ export const ShowVehicles = Mount.makeStream(
         }
       }
       const flushSheetUpdate = (area: Circle) => {
+        sheetUpdatedAt = performance.now()
         areaForSheet = area
         updateWanted()
       }
+      const isSheetDue = () =>
+        !isGestureActive() || performance.now() - sheetUpdatedAt >= AREA_GESTURE_SHEET_MS
       const reportArea = (shouldUpdateSheet: boolean, delaySheetMs = 0) => {
         clearTimeout(pendingReport)
+        pendingReport = undefined
         reportedAt = performance.now()
         loadStopTiles()
         if (shouldUpdateSheet) {
@@ -1816,6 +2069,7 @@ export const ShowVehicles = Mount.makeStream(
         updateWanted()
       }
       fitPadding()
+      map.setPadding({ top: 0, right: 0, bottom: padBottom, left: 0 })
       reportArea(true)
       map.on("resize", fitPadding)
       onGestureEnd = () => {
@@ -1824,15 +2078,17 @@ export const ShowVehicles = Mount.makeStream(
       map.on("movestart", () => {
         clearTimeout(pendingSheetUpdate)
       })
+      const reportAreaWhenDue = () => reportArea(isSheetDue())
       map.on("move", () => {
-        clearTimeout(pendingReport)
-        pendingReport = setTimeout(() => reportArea(!isGestureActive()), Math.max(0, reportedAt + AREA_REPORT_MS - performance.now()))
+        if (pendingReport === undefined) {
+          pendingReport = setTimeout(reportAreaWhenDue, Math.max(0, reportedAt + AREA_REPORT_MS - performance.now()))
+        }
       })
       map.on("moveend", () => {
         emitAlerts()
         if (isGestureActive()) {
           clearTimeout(pendingReport)
-          pendingReport = setTimeout(() => reportArea(!isGestureActive()), Math.max(0, reportedAt + AREA_REPORT_MS - performance.now()))
+          pendingReport = setTimeout(reportAreaWhenDue, Math.max(0, reportedAt + AREA_REPORT_MS - performance.now()))
           return
         }
         reportArea(true, 120)
@@ -1859,9 +2115,72 @@ export const ShowVehicles = Mount.makeStream(
         ),
         (timer) => Effect.sync(() => clearInterval(timer))
       )
-      yield* Effect.acquireRelease(
-        Effect.sync(() => setInterval(emitDebug, DEBUG_REPORT_MS)),
-        (timer) => Effect.sync(() => clearInterval(timer))
+      let debugTimer: ReturnType<typeof setInterval> | undefined
+      const renderMap = map._render
+      const timedRenderMap = (paintStartTimeStamp: number) => {
+        const startedAt = performance.now()
+        renderMap.call(map, paintStartTimeStamp)
+        frameMapMs += performance.now() - startedAt
+        return map
+      }
+      const getLabel = renderer.getLabel
+      const timedGetLabel: typeof getLabel = (text, style) => {
+        if (renderer.hasLabel(text, style)) return getLabel.call(renderer, text, style)
+        const startedAt = performance.now()
+        const label = getLabel.call(renderer, text, style)
+        frameTextMs += performance.now() - startedAt
+        return label
+      }
+      const easeTo = map.easeTo
+      const timedEaseTo = (...easeArgs: Parameters<typeof easeTo>) => {
+        const startedAt = performance.now()
+        easeTo.apply(map, easeArgs)
+        frameCamMs += performance.now() - startedAt
+        return map
+      }
+      const fitBounds = map.fitBounds
+      const timedFitBounds = (...fitArgs: Parameters<typeof fitBounds>) => {
+        const startedAt = performance.now()
+        fitBounds.apply(map, fitArgs)
+        frameCamMs += performance.now() - startedAt
+        return map
+      }
+      const countTile = (event: maplibregl.MapSourceDataEvent) => {
+        if (event.tile !== undefined) frameTiles++
+      }
+      const domChanges = new MutationObserver((records) => {
+        for (const record of records) {
+          const element = record.target instanceof Element ? record.target : record.target.parentElement
+          if (element?.closest(".debug") == null) {
+            frameDomChanges++
+            isLayoutPending = true
+          }
+        }
+      })
+      const syncDebugTimer = () => {
+        clearInterval(debugTimer)
+        debugTimer = undefined
+        map._render = renderMap
+        renderer.getLabel = getLabel
+        map.easeTo = easeTo
+        map.fitBounds = fitBounds
+        map.off("sourcedata", countTile)
+        domChanges.disconnect()
+        if (!filters.isDebugOpen) return
+        debugTimer = setInterval(emitDebug, DEBUG_REPORT_MS)
+        map._render = timedRenderMap
+        renderer.getLabel = timedGetLabel
+        map.easeTo = timedEaseTo
+        map.fitBounds = timedFitBounds
+        map.on("sourcedata", countTile)
+        domChanges.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true })
+      }
+      syncDebugTimer()
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          clearInterval(debugTimer)
+          domChanges.disconnect()
+        })
       )
 
       let shownVehicle: SelectedVehicle | null = null
@@ -1905,8 +2224,10 @@ export const ShowVehicles = Mount.makeStream(
           chunks.push(value)
           totalLength += value.byteLength
         }
-        bucketAt(performance.now()).streamBytes += totalLength
-        sessionBytes += totalLength
+        if (filters.isDebugOpen) {
+          bucketAt(performance.now()).streamBytes += totalLength
+          sessionBytes += totalLength
+        }
         const merged = new Uint8Array(totalLength)
         let offset = 0
         for (const chunk of chunks) {
@@ -2030,8 +2351,7 @@ export const ShowVehicles = Mount.makeStream(
           }
           if (latest.isFollowing && !filters.isFollowing && latest.selectedId !== null) {
             followLocked = false
-            const minZ = focusMinZoom()
-            followTargetZoom = map.getZoom() < minZ ? minZ : null
+            followTargetZoom = map.getZoom() < STOP_NAME_MIN_ZOOM ? STOP_NAME_MIN_ZOOM : null
             map.stop()
           } else if (!latest.isFollowing) {
             followLocked = false
@@ -2045,12 +2365,18 @@ export const ShowVehicles = Mount.makeStream(
           const isFocusChanging = latest.focusId !== filters.focusId
           const isDebugChanging = latest.isDebugOpen !== filters.isDebugOpen ||
             latest.isShowingDebugTiles !== filters.isShowingDebugTiles
-          const isDebugReset = latest.debugResetCount !== filters.debugResetCount
+          const isDebugReset = latest.debugResetCount !== filters.debugResetCount || (latest.isDebugOpen && !filters.isDebugOpen)
+          const isDebugToggling = latest.isDebugOpen !== filters.isDebugOpen
+          const isSheetMoving = latest.isSheetFolded !== filters.isSheetFolded
+          const isReconnecting = latest.debugReconnectCount !== filters.debugReconnectCount
           const debugJump = latest.debugJump !== null && latest.debugJump.count !== filters.debugJump?.count
             ? latest.debugJump.place
             : null
           filters = latest
           if (isDebugReset) resetDebugStats()
+          if (isDebugToggling) syncDebugTimer()
+          if (isReconnecting) activeTransport?.close()
+          if (isSheetMoving) fitPadding()
           if (debugJump === DEBUG_FINLAND) {
             map.fitBounds(FINLAND_BOUNDS, { duration: 0 })
           } else if (debugJump !== null) {
@@ -2074,6 +2400,8 @@ export const ShowVehicles = Mount.makeStream(
             lastSelectedId = latest.selectedId
             routeStops = new Set(latest.routeStopIds)
             passedStops = new Set(latest.passedStopIds)
+            routeStopIds = latest.routeStopIds
+            passedStopIds = latest.passedStopIds
             updateSpecialStops()
           }
           const selected = latest.selectedId === null ? undefined : vehicles.get(latest.selectedId)
@@ -2141,6 +2469,7 @@ export const ShowVehicles = Mount.makeStream(
           }).pipe(
             Stream.tap((chunk) =>
               Effect.sync(() => {
+                if (!filters.isDebugOpen) return
                 bucketAt(performance.now()).streamBytes += chunk.byteLength
                 sessionBytes += chunk.byteLength
               })
@@ -2150,7 +2479,7 @@ export const ShowVehicles = Mount.makeStream(
             Stream.mapEffect((line) =>
               Effect.try(() => {
                 if (line.length === 0) return null as Uint8Array | null
-                bucketAt(performance.now()).streamMessages++
+                if (filters.isDebugOpen) bucketAt(performance.now()).streamMessages++
                 const message = JSON.parse(line) as LiveMessage
                 if ("vehicles" in message) {
                   learnVehicleInfos(message.vehicles)
@@ -2278,7 +2607,7 @@ export const ShowVehicles = Mount.makeStream(
               const tracked = vehicles.get(info.id)
               if (tracked === undefined) {
                 const report = toReport(vehicle, undefined)
-                vehicles.set(info.id, {
+                const added: TrackedVehicle = {
                   vehicle,
                   report,
                   detailAt: now,
@@ -2298,12 +2627,12 @@ export const ShowVehicles = Mount.makeStream(
                   shown: 0,
                   seenAt: now,
                   forgetAfterMs: vehicleForgetMs,
-                  offset: [0, 0],
-                  bundleKey: "",
-                  bundleIndex: 0,
-                  slideFrom: [0, 0],
-                  slideStartedAt: 0
-                })
+                  wx: 0,
+                  wy: 0,
+                  ...unplaced()
+                }
+                vehicles.set(info.id, added)
+                vehicleList.push(added)
                 continue
               }
               tracked.vehicle = vehicle
@@ -2360,7 +2689,7 @@ export const ShowVehicles = Mount.makeStream(
               if (info.id === filters.selectedId) showSelected(vehicle)
               if (tracked === undefined) {
                 const report = toReport(vehicle, undefined)
-                vehicles.set(info.id, {
+                const added: TrackedVehicle = {
                   vehicle,
                   report,
                   detailAt: 0,
@@ -2380,12 +2709,12 @@ export const ShowVehicles = Mount.makeStream(
                   shown: 0,
                   seenAt: now,
                   forgetAfterMs: vehicleForgetMs,
-                  offset: [0, 0],
-                  bundleKey: "",
-                  bundleIndex: 0,
-                  slideFrom: [0, 0],
-                  slideStartedAt: 0
-                })
+                  wx: 0,
+                  wy: 0,
+                  ...unplaced()
+                }
+                vehicles.set(info.id, added)
+                vehicleList.push(added)
                 continue
               }
               tracked.vehicle = vehicle
@@ -2398,6 +2727,7 @@ export const ShowVehicles = Mount.makeStream(
             }
           }
 
+          if (!filters.isDebugOpen) return
           const bucket = bucketAt(now)
           sessionBytes += size
           if (kind === DETAIL_KIND) {
@@ -2420,54 +2750,99 @@ export const ShowVehicles = Mount.makeStream(
         return entry === undefined || entry === "loading" || entry === "missing" ? null : entry
       }
       const shapeOf = (report: Report) => report.shape === null ? null : loadedShape(report.shape)
-      interface CircleHit {
-        readonly id: string
-        readonly wx: number
-        readonly wy: number
-        readonly ox: number
-        readonly oy: number
-      }
-      interface PillHit {
-        readonly id: string
-        readonly wx: number
-        readonly wy: number
-        readonly ox: number
-        readonly oy: number
-        readonly halfW: number
-        readonly halfH: number
-      }
       interface StopHit {
-        readonly id: string
-        readonly isLabel: boolean
-        readonly wx: number
-        readonly wy: number
-        readonly ox: number
-        readonly oy: number
-        readonly halfW: number
-        readonly halfH: number
+        id: string
+        isLabel: boolean
+        wx: number
+        wy: number
+        ox: number
+        oy: number
+        halfW: number
+        halfH: number
       }
-      let drawnPills: Array<PillHit> = []
-      let drawnCircles: Array<CircleHit> = []
-      let drawnStopHits: Array<StopHit> = []
-      let drawnFaintDots: Array<readonly [number, number, number, number]> = []
+      const newStopHit = (): StopHit => ({ id: "", isLabel: false, wx: 0, wy: 0, ox: 0, oy: 0, halfW: 0, halfH: 0 })
+      interface PlaceBox {
+        stopId: string
+        place: string
+        name: string
+        count: number
+        priority: number
+        wx: number
+        wy: number
+        x: number
+        y: number
+        left: number
+        right: number
+        top: number
+        bottom: number
+        order: number
+        placeOrder: number
+        batchBuild: number
+        nextInPlace: PlaceBox | null
+        lastInPlace: PlaceBox | null
+      }
+      const newPlaceBox = (): PlaceBox => ({
+        stopId: "",
+        place: "",
+        name: "",
+        count: 0,
+        priority: 0,
+        wx: 0,
+        wy: 0,
+        x: 0,
+        y: 0,
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        order: 0,
+        placeOrder: 0,
+        batchBuild: 0,
+        nextInPlace: null,
+        lastInPlace: null
+      })
+      const byLabelPriority = (a: PlaceBox, b: PlaceBox) =>
+        b.priority - a.priority || a.placeOrder - b.placeOrder || a.order - b.order
+      const drawnPills: Array<TrackedVehicle> = []
+      let drawnPillCount = 0
+      const drawnCircles: Array<TrackedVehicle> = []
+      let drawnCircleCount = 0
+      const stopHits = new ScratchList<StopHit>()
+      const selectedStopMarks = new ScratchList<StopHit>()
+      const placeBoxes = new ScratchList<PlaceBox>()
+      const firstPlaceBoxes = new Map<string, PlaceBox>()
+      const stopIconBoxes = new BoxGrid()
+      const labelBoxes = new BoxGrid()
+      const vehicleBundles = new Bundles<TrackedVehicle>()
+      const stopBundles = new Bundles<TrackedStop>()
+      const stopDots = new ScratchList<TrackedStop>()
+      const missingShapes: Array<PendingShape> = []
+      const dotTileRange = emptyTileRange()
+      const stopTileRange = emptyTileRange()
+      const tapPoint = { x: 0, y: 0 }
 
       let drawnRoute: Shape | null = null
       let routeColor = OTHER_COLOR
-      let linkedPairs = new Set<string>()
-      let staticStopLinked = new Set<string>()
-      let stopPlacements: Array<StopPlacement> = []
-      let staticStopGroups: ReadonlyArray<ReadonlyArray<StopPlacement>> = []
       let stopAnchorWx = 0
       let stopAnchorWy = 0
-      let staticStopPlacementsKey = ""
-      let staticStopRenderKey = ""
-      let faintStopsKey = ""
+      let placementBuild = 0
+      let batchBuild = 0
+      let placedStopsZoom = NaN
+      let placedStopsBearing = NaN
+      let placedStopsVersion = -1
+      let placedSelectedStopId = ""
+      let isStopBatchStale = true
+      let stopBatchRouteColor = OTHER_COLOR
+      let stopBatchIsDark = false
+      let stopBatchAtlasGeneration = -1
+      let faintStopsVersion = -1
+      let faintStopsIsDark = false
       let wasActiveStopSlide = false
       let wasShowingAllStops = false
       let wasShowingFaintStops = false
       let allStopsShownAt = 0
       let faintStopsShownAt = 0
-      let shownLocation: (typeof myLocation)[number] | null = null
+      let shownLocation: { lon: number; lat: number; accuracy: number } | null = null
       let locationAddedAt = 0
 
       // GPU batches: static batches stay resident on GPU across pans; dynamic batches upload 1 buffer each
@@ -2499,27 +2874,29 @@ export const ShowVehicles = Mount.makeStream(
         textWidths.set(text, width)
         return width
       }
+      const pillHalfWidth = (route: string) =>
+        route.length <= 1 ? PILL_HALF_HEIGHT : Math.max(PILL_HALF_HEIGHT, textWidth(route) / 2 + PILL_PADDING_X)
 
       map.on("click", (event) => {
         const { x, y } = event.point
-        const cam = getCameraView()
+        updateCamera()
 
         // 1. Exact hits: vehicle pills -> stop/hub markers -> stop/place labels
         let bestVehicleId: string | undefined
         let bestVehicleDist = Infinity
-        for (let i = drawnPills.length - 1; i >= 0; i--) {
-          const hit = drawnPills[i]!
-          const [sx, sy] = projectDelta(hit.wx, hit.wy, cam)
-          const dx = Math.max(0, Math.abs(x - (sx + hit.ox)) - hit.halfW)
-          const dy = Math.max(0, Math.abs(y - (sy + hit.oy)) - hit.halfH)
+        for (let i = drawnPillCount - 1; i >= 0; i--) {
+          const tracked = drawnPills[i]!
+          projectDelta(worldX(tracked.motion.lon), worldY(tracked.motion.lat), cam, tapPoint)
+          const dx = Math.max(0, Math.abs(x - (tapPoint.x + tracked.offset[0])) - pillHalfWidth(tracked.vehicle.route))
+          const dy = Math.max(0, Math.abs(y - (tapPoint.y + tracked.offset[1])) - PILL_HALF_HEIGHT)
           if (dx === 0 && dy === 0) {
-            Queue.offerUnsafe(queue, { _tag: "TappedVehicle", id: hit.id })
+            Queue.offerUnsafe(queue, { _tag: "TappedVehicle", id: tracked.vehicle.id })
             return
           }
           const d = Math.hypot(dx, dy)
           if (d <= TAP_RADIUS_PIXELS && d < bestVehicleDist) {
             bestVehicleDist = d
-            bestVehicleId = hit.id
+            bestVehicleId = tracked.vehicle.id
           }
         }
         let exactLabelId: string | undefined
@@ -2527,11 +2904,11 @@ export const ShowVehicles = Mount.makeStream(
         let bestStopDist = Infinity
         let bestLabelId: string | undefined
         let bestLabelDist = Infinity
-        for (let i = drawnStopHits.length - 1; i >= 0; i--) {
-          const hit = drawnStopHits[i]!
-          const [sx, sy] = projectDelta(hit.wx, hit.wy, cam)
-          const dx = Math.max(0, Math.abs(x - (sx + hit.ox)) - hit.halfW)
-          const dy = Math.max(0, Math.abs(y - (sy + hit.oy)) - hit.halfH)
+        for (let i = stopHits.count - 1; i >= 0; i--) {
+          const hit = stopHits.items[i]!
+          projectDelta(hit.wx, hit.wy, cam, tapPoint)
+          const dx = Math.max(0, Math.abs(x - (tapPoint.x + hit.ox)) - hit.halfW)
+          const dy = Math.max(0, Math.abs(y - (tapPoint.y + hit.oy)) - hit.halfH)
           if (dx === 0 && dy === 0) {
             if (!hit.isLabel) {
               Queue.offerUnsafe(queue, { _tag: "TappedStop", id: hit.id })
@@ -2558,13 +2935,13 @@ export const ShowVehicles = Mount.makeStream(
 
         // 2. Proximity hits: vehicle pills/circles -> stop/hub markers -> stop/place labels
         if (bestVehicleId === undefined) {
-          for (let i = drawnCircles.length - 1; i >= 0; i--) {
-            const hit = drawnCircles[i]!
-            const [sx, sy] = projectDelta(hit.wx, hit.wy, cam)
-            const d = Math.hypot(x - (sx + hit.ox), y - (sy + hit.oy)) - MARKER_RADIUS
+          for (let i = drawnCircleCount - 1; i >= 0; i--) {
+            const tracked = drawnCircles[i]!
+            projectDelta(worldX(tracked.motion.lon), worldY(tracked.motion.lat), cam, tapPoint)
+            const d = Math.hypot(x - (tapPoint.x + tracked.offset[0]), y - (tapPoint.y + tracked.offset[1])) - MARKER_RADIUS
             if (d <= TAP_RADIUS_PIXELS && d < bestVehicleDist) {
               bestVehicleDist = d
-              bestVehicleId = hit.id
+              bestVehicleId = tracked.vehicle.id
             }
           }
         }
@@ -2581,13 +2958,16 @@ export const ShowVehicles = Mount.makeStream(
         // 3. Faint stops
         let bestFaint: readonly [number, number] | undefined
         let bestDist = Infinity
-        for (let i = 0; i < drawnFaintDots.length; i++) {
-          const dot = drawnFaintDots[i]!
-          const [sx, sy] = projectDelta(dot[2], dot[3], cam)
-          const d = Math.hypot(x - sx, y - sy) - FAINT_STOP_RADIUS
-          if (d <= TAP_RADIUS_PIXELS && d < bestDist) {
-            bestDist = d
-            bestFaint = [dot[0], dot[1]]
+        for (let t = 0; t < dotTileRange.keys.length; t++) {
+          const dots = dotTiles.get(dotTileRange.keys[t]!)
+          if (dots === undefined) continue
+          for (let i = 0; i < dots.length; i += 4) {
+            projectDelta(dots[i + 2]!, dots[i + 3]!, cam, tapPoint)
+            const d = Math.hypot(x - tapPoint.x, y - tapPoint.y) - FAINT_STOP_RADIUS
+            if (d <= TAP_RADIUS_PIXELS && d < bestDist) {
+              bestDist = d
+              bestFaint = [dots[i]!, dots[i + 1]!]
+            }
           }
         }
         if (bestFaint !== undefined) {
@@ -2602,6 +2982,291 @@ export const ShowVehicles = Mount.makeStream(
         let lastRenderedAt = 0
         let drawnInMapRender = false
 
+        const resolvePoint = (id: string): [number, number] | null => {
+          const v = vehicles.get(id)
+          if (v !== undefined) return [v.motion.lon, v.motion.lat]
+          const known = knownStopPositions.get(id)?.position
+          if (known !== undefined) return [known[0], known[1]]
+          const stop = trackedStops.get(id)?.stop ?? hubStops.get(id)?.stop
+          return stop === undefined ? null : [stop.lon, stop.lat]
+        }
+
+        const pushRing = (
+          batch: RectBatch,
+          wx: number,
+          wy: number,
+          ox: number,
+          oy: number,
+          halfW: number,
+          halfH: number,
+          gap: number,
+          alpha: number,
+          colors: StopColors
+        ) => {
+          const ringW = halfW + gap + SELECTION_RING_WIDTH
+          const ringH = halfH + gap + SELECTION_RING_WIDTH
+          const outer = SELECTION_OUTLINE_PIXELS
+          const outline = colors.outline
+          const fill = colors.selectedFill
+          pushRect(batch, wx, wy, ox, oy, ringW + outer, ringH + outer, ringH + outer, SELECTION_RING_WIDTH + 2 * outer, 0, 0, 0, 0, outline[0] / 255, outline[1] / 255, outline[2] / 255, alpha)
+          pushRect(batch, wx, wy, ox, oy, ringW, ringH, ringH, SELECTION_RING_WIDTH, 0, 0, 0, 0, fill[0] / 255, fill[1] / 255, fill[2] / 255, alpha)
+        }
+
+        const pushSelectionRing = (
+          batch: RectBatch,
+          wx: number,
+          wy: number,
+          ox: number,
+          oy: number,
+          halfW: number,
+          halfH: number,
+          colors: StopColors,
+          now: number
+        ) => {
+          pushRing(batch, wx, wy, ox, oy, halfW, halfH, SELECTION_RING_GAP_PIXELS, 1, colors)
+          if (ping === null) return
+          const t = (now - ping.startedAt) / PING_MS
+          if (t < 0 || t > 1) return
+          const grow = PING_GROW_PIXELS * (1 - (1 - t) ** 3)
+          pushRing(batch, wx, wy, ox, oy, halfW, halfH, SELECTION_RING_GAP_PIXELS + grow, 1 - t, colors)
+        }
+
+        const isHubCollapsed = (placeId: string, zoom: number, isShowingAllStops: boolean) =>
+          hubStops.has(placeId) &&
+          (isShowingAllStops || placeId === filters.selectedId) &&
+          zoom < (hubExpandZoom.get(placeId) ?? HUB_MIN_ZOOM)
+
+        const considerStop = (tracked: TrackedStop, zoom: number, isShowingAllStops: boolean, isShowingStopCodes: boolean) => {
+          if (tracked.consideredAt === placementBuild) return
+          tracked.consideredAt = placementBuild
+          const { id } = tracked.stop
+          const isHub = hubStops.has(id)
+          const isSelectedStop = id === filters.selectedId || tracked.place === filters.selectedId
+          const isSpecial = routeStops.has(id) || passedStops.has(id) || isSelectedStop
+          const isShown = isHub
+            ? isHubCollapsed(id, zoom, isShowingAllStops)
+            : isSpecial || (isShowingAllStops && (tracked.stop.isDetached === true || !isHubCollapsed(tracked.place, zoom, isShowingAllStops)))
+          if (!isShown) return
+          const isDetailed = isShowingStopCodes || isSelectedStop
+          const text = isDetailed ? tracked.platform : ""
+          const isDot = text === ""
+          const multiModes = isHub ? hubModes.get(id) : undefined
+          const dotHalfW = multiModes !== undefined
+            ? (multiModes.length === 3 ? 10 : MULTI_HUB_HALF_H)
+            : isHub
+            ? HUB_RADIUS
+            : STOP_RADIUS
+          const dotHalfH = multiModes !== undefined ? MULTI_HUB_HALF_H : isHub ? HUB_RADIUS : STOP_RADIUS
+          let dwx = tracked.wx - stopAnchorWx
+          if (dwx > 0.5) dwx -= 1
+          else if (dwx < -0.5) dwx += 1
+          const dx = dwx * cam.worldSize
+          const dy = (tracked.wy - stopAnchorWy) * cam.worldSize
+          tracked.label = text
+          tracked.relX = dx * cam.cosB + dy * cam.sinB
+          tracked.relY = -dx * cam.sinB + dy * cam.cosB
+          tracked.x = cam.centerScreenX + tracked.relX
+          tracked.y = cam.centerScreenY + tracked.relY
+          tracked.halfWidth = isDot
+            ? dotHalfW
+            : text.length <= 1
+            ? STOP_HALF_HEIGHT
+            : Math.max(STOP_HALF_HEIGHT, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + STOP_PADDING_X)
+          tracked.halfHeight = isDot ? dotHalfH : STOP_HALF_HEIGHT
+          if (isDetailed) stopBundles.placed.add(tracked)
+          else stopDots.add(tracked)
+        }
+
+        const emitStop = (tracked: TrackedStop, isDark: boolean, bearing: number, isShowingStopCodes: boolean) => {
+          const { stop, wx, wy, offset } = tracked
+          const stopColors = isDark ? DARK_STOP_COLORS : LIGHT_STOP_COLORS
+          const isSelected = stop.id === filters.selectedId || stop.place === filters.selectedId
+          const isOnRoute = routeStops.has(stop.id)
+          const isPassed = passedStops.has(stop.id)
+          const isHub = hubStops.has(stop.id)
+          const mode = stop.mode ?? "bus"
+          const modeBorder = (isDark ? DARK_STOP_MODE_COLORS[mode] : LIGHT_STOP_MODE_COLORS[mode]) ?? stopColors.border
+          const fillColor = isSelected ? stopColors.selectedFill : stopColors.fill
+          const borderColor = isSelected ? stopColors.selectedBorder : isOnRoute ? routeColor : isPassed ? stopColors.passed : modeBorder
+          const textColor = isSelected ? stopColors.selectedText : stopColors.text
+          const borderWidth = isOnRoute ? ROUTE_STOP_BORDER_WIDTH : isPassed ? PASSED_STOP_BORDER_WIDTH : isHub ? HUB_BORDER_WIDTH : STOP_BORDER_WIDTH
+          const fr = fillColor[0] / 255
+          const fg = fillColor[1] / 255
+          const fb = fillColor[2] / 255
+          const br = borderColor[0] / 255
+          const bg = borderColor[1] / 255
+          const bb = borderColor[2] / 255
+          const ox = offset[0]
+          const oy = offset[1]
+          let halfW: number
+          let halfH: number
+
+          if (isHub) {
+            const multiModes = hubModes.get(stop.id)
+            if (multiModes !== undefined && multiModes.length > 1) {
+              halfW = multiModes.length === 3 ? 10 : MULTI_HUB_HALF_H
+              halfH = MULTI_HUB_HALF_H
+              const frameBorder = isSelected ? stopColors.selectedBorder : stopColors.border
+              pushRect(
+                stopRectBatch,
+                wx,
+                wy,
+                ox,
+                oy,
+                halfW,
+                halfH,
+                MULTI_HUB_CORNER_RADIUS,
+                MULTI_HUB_BORDER_WIDTH,
+                fr,
+                fg,
+                fb,
+                1,
+                frameBorder[0] / 255,
+                frameBorder[1] / 255,
+                frameBorder[2] / 255,
+                1
+              )
+              if (multiModes.length === 2) {
+                for (let i = 0; i < 2; i++) {
+                  const pc = MODE_COLORS[multiModes[i]!] ?? OTHER_COLOR
+                  pushRect(
+                    stopRectBatch,
+                    wx,
+                    wy,
+                    ox + (i === 0 ? -2.9 : 2.9),
+                    oy,
+                    2.3,
+                    5.2,
+                    1.6,
+                    0,
+                    pc[0] / 255,
+                    pc[1] / 255,
+                    pc[2] / 255,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0
+                  )
+                }
+              } else if (multiModes.length === 3) {
+                for (let i = 0; i < 3; i++) {
+                  const pc = MODE_COLORS[multiModes[i]!] ?? OTHER_COLOR
+                  pushRect(
+                    stopRectBatch,
+                    wx,
+                    wy,
+                    ox + (i - 1) * 4.2,
+                    oy,
+                    1.6,
+                    5.2,
+                    1.3,
+                    0,
+                    pc[0] / 255,
+                    pc[1] / 255,
+                    pc[2] / 255,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0
+                  )
+                }
+              } else {
+                const shown = Math.min(4, multiModes.length)
+                for (let i = 0; i < shown; i++) {
+                  const pc = MODE_COLORS[multiModes[i]!] ?? OTHER_COLOR
+                  const col = i % 2
+                  const row = Math.floor(i / 2)
+                  pushRect(
+                    stopRectBatch,
+                    wx,
+                    wy,
+                    ox + (col === 0 ? -2.8 : 2.8),
+                    oy + (row === 0 ? -2.8 : 2.8),
+                    2.2,
+                    2.2,
+                    1.2,
+                    0,
+                    pc[0] / 255,
+                    pc[1] / 255,
+                    pc[2] / 255,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0
+                  )
+                }
+              }
+            } else {
+              halfW = HUB_RADIUS
+              halfH = HUB_RADIUS
+              pushRect(stopRectBatch, wx, wy, ox, oy, halfW, halfH, HUB_CORNER_RADIUS, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
+            }
+          } else if (tracked.label === "") {
+            halfW = STOP_RADIUS
+            halfH = STOP_RADIUS
+            pushRect(stopDotBatch, wx, wy, ox, oy, halfW, halfH, halfW, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
+          } else {
+            halfW = tracked.halfWidth
+            halfH = tracked.halfHeight
+            pushRect(stopRectBatch, wx, wy, ox, oy, halfW, halfH, STOP_HALF_HEIGHT, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
+            const glyph = renderer.getLabel(tracked.label, "stopCode")
+            pushText(
+              stopCodeBatch,
+              wx,
+              wy,
+              ox,
+              oy,
+              glyph.halfW,
+              glyph.halfH,
+              glyph.u0,
+              glyph.v0,
+              glyph.u1,
+              glyph.v1,
+              textColor[0] / 255,
+              textColor[1] / 255,
+              textColor[2] / 255,
+              1
+            )
+          }
+          if (!isHub && (isShowingStopCodes || isSelected) && stop.heading !== undefined) {
+            const angle = (stop.heading - bearing) * Math.PI / 180
+            const eastDir = Math.sin(angle)
+            const northDir = Math.cos(angle)
+            const straight = Math.max(0, halfW - halfH)
+            const sideReach = Math.abs(northDir) > 1e-4 ? halfH / Math.abs(northDir) : Infinity
+            const reach = sideReach * Math.abs(eastDir) <= straight
+              ? sideReach
+              : straight * Math.abs(eastDir) + Math.sqrt(Math.max(0, halfH ** 2 - (straight * northDir) ** 2))
+            const arrowSize = tracked.label === "" ? 4.2 : 4.8
+            pushArrow(
+              stopArrowBatch,
+              wx,
+              wy,
+              ox + eastDir * (reach - 1.2),
+              oy - northDir * (reach - 1.2),
+              angle,
+              arrowSize,
+              br,
+              bg,
+              bb,
+              0.9
+            )
+          }
+          const hit = stopHits.reuse(newStopHit)
+          hit.id = stop.id
+          hit.isLabel = false
+          hit.wx = wx
+          hit.wy = wy
+          hit.ox = ox
+          hit.oy = oy
+          hit.halfW = halfW
+          hit.halfH = halfH
+          if (isSelected) selectedStopMarks.add(hit)
+        }
+
         const doRender = (now: number, fromMapRender: boolean) => {
           if (document.hidden) {
             previousFrame = now
@@ -2615,33 +3280,22 @@ export const ShowVehicles = Mount.makeStream(
             }
             if (isGestureActive() && now - lastMapRenderAt < 100) return
             if (
-              zoom < REGIONAL_OVERVIEW_MAX_ZOOM &&
               !wasActiveStopSlide &&
               ping === null &&
               !filters.isFollowing &&
-              shownLocation === null &&
               (filters.focusId === null || filters.focusId === focusedId)
             ) {
-              const minIntervalMs = zoom >= DETAIL_MIN_ZOOM ? 33 : 66
+              const minIntervalMs = zoom >= SMOOTH_IDLE_MIN_ZOOM ? 16 : zoom >= DETAIL_MIN_ZOOM ? 33 : 66
               if (now - lastRenderedAt < minIntervalMs) return
             }
           } else {
             drawnInMapRender = true
           }
           lastRenderedAt = now
-          const drawStartedAt = performance.now()
+          const drawStartedAt = filters.isDebugOpen ? performance.now() : 0
           const frameSeconds = Math.max(0, now - previousFrame) / 1000
           const isResuming = frameSeconds > RESUME_AFTER_SECONDS
           previousFrame = now
-
-          const resolvePoint = (id: string): [number, number] | null => {
-            const v = vehicles.get(id)
-            if (v !== undefined) return [v.motion.lon, v.motion.lat]
-            const known = knownStopPositions.get(id)?.position
-            if (known !== undefined) return [known[0], known[1]]
-            const stop = trackedStops.get(id)?.stop ?? hubStops.get(id)?.stop
-            return stop === undefined ? null : [stop.lon, stop.lat]
-          }
 
           if (filters.focusId === null) {
             focusedId = null
@@ -2655,7 +3309,7 @@ export const ShowVehicles = Mount.makeStream(
                 : null
               const placeOf = (id: string) => id.startsWith("place:") ? id : trackedStops.get(id)?.place ?? id
               const isSamePlace = filters.focusContextId !== null && placeOf(filters.focusId) === placeOf(filters.focusContextId)
-              const pairDist = context !== null ? metersBetweenPoints(center, context) : 0
+              const pairDist = context !== null ? metersBetween(center[0], center[1], context[0], context[1]) : 0
               if (context !== null && !isSamePlace && pairDist >= PAIR_FRAME_MIN_METERS && pairDist <= PAIR_FRAME_MAX_METERS) {
                 if (!reducedMotion.matches) ping = { id: filters.focusId, startedAt: now + PING_DELAY_MS }
                 const isWide = mapWidth >= WIDE_MIN_WIDTH
@@ -2674,12 +3328,16 @@ export const ShowVehicles = Mount.makeStream(
                       bottom: marginY,
                       left: panelWidth + marginX
                     },
-                    maxZoom: Math.max(zoom, focusMinZoom()),
+                    maxZoom: Math.max(zoom, STOP_NAME_MIN_ZOOM),
                     duration: 500
                   }
                 )
               } else {
-                map.easeTo({ center, zoom: Math.max(zoom, focusMinZoom()) })
+                map.easeTo({
+                  center,
+                  zoom: Math.max(zoom, STOP_NAME_MIN_ZOOM),
+                  padding: { top: 0, right: 0, bottom: padBottom, left: 0 }
+                })
               }
             }
           }
@@ -2688,32 +3346,14 @@ export const ShowVehicles = Mount.makeStream(
             ping = null
           }
           const selectionColors = darkScheme.matches ? DARK_STOP_COLORS : LIGHT_STOP_COLORS
-          const [selectionR, selectionG, selectionB] = selectionColors.selectedFill
-          const [outlineR, outlineG, outlineB] = selectionColors.outline
-          const pushRing = (batch: RectBatch, wx: number, wy: number, ox: number, oy: number, halfW: number, halfH: number, gap: number, alpha: number) => {
-            const ringW = halfW + gap + SELECTION_RING_WIDTH
-            const ringH = halfH + gap + SELECTION_RING_WIDTH
-            const outer = SELECTION_OUTLINE_PIXELS
-            pushRect(batch, wx, wy, ox, oy, ringW + outer, ringH + outer, ringH + outer, SELECTION_RING_WIDTH + 2 * outer, 0, 0, 0, 0, outlineR / 255, outlineG / 255, outlineB / 255, alpha)
-            pushRect(batch, wx, wy, ox, oy, ringW, ringH, ringH, SELECTION_RING_WIDTH, 0, 0, 0, 0, selectionR / 255, selectionG / 255, selectionB / 255, alpha)
-          }
-          const pushSelectionRing = (batch: RectBatch, wx: number, wy: number, ox: number, oy: number, halfW: number, halfH: number) => {
-            pushRing(batch, wx, wy, ox, oy, halfW, halfH, SELECTION_RING_GAP_PIXELS, 1)
-            if (ping === null) return
-            const t = (now - ping.startedAt) / PING_MS
-            if (t < 0 || t > 1) return
-            const grow = PING_GROW_PIXELS * (1 - (1 - t) ** 3)
-            pushRing(batch, wx, wy, ox, oy, halfW, halfH, SELECTION_RING_GAP_PIXELS + grow, 1 - t)
-          }
 
-          const cam = getCameraView()
+          updateCamera()
           renderer.resize(cam.width, cam.height, cam.dpr)
           const atlasGenStart = renderer.atlasGeneration
-          const bounds = map.getBounds()
-          const west = bounds.getWest()
-          const east = bounds.getEast()
-          const south = bounds.getSouth()
-          const north = bounds.getNorth()
+          const west = view.west
+          const east = view.east
+          const south = view.south
+          const north = view.north
           const lonMargin = (east - west) * OFFSCREEN_MARGIN
           const latMargin = (north - south) * OFFSCREEN_MARGIN
           const minLon = west - lonMargin
@@ -2732,22 +3372,25 @@ export const ShowVehicles = Mount.makeStream(
           resetRectBatch(selectedStopBatch, cam.centerWx, cam.centerWy)
           resetRectBatch(selectedVehicleBatch, cam.centerWx, cam.centerWy)
 
-          const nextCircles: Array<CircleHit> = []
-          const nextPills: Array<PillHit> = []
-          const vehiclePlacements: Array<VehiclePlacement> = []
-          const missingShapes: Array<PendingShape> = []
+          drawnCircleCount = 0
+          drawnPillCount = 0
+          vehicleBundles.placed.clear()
           let selectedRoute: Shape | null = null
           let selectedColor = OTHER_COLOR
           const fadeStep = frameSeconds * 1000 / FADE_MS
           const ringDecay = 1 - Math.exp(-frameSeconds / RING_FADE_SECONDS)
           const activeModes = filters.modes
 
-          for (const [id, tracked] of vehicles) {
+          let keptVehicles = 0
+          for (let i = 0; i < vehicleList.length; i++) {
+            const tracked = vehicleList[i]!
+            const id = tracked.vehicle.id
             if (now - tracked.seenAt > tracked.forgetAfterMs) {
               vehicles.delete(id)
               if (id === filters.selectedId) showSelected(null)
               continue
             }
+            vehicleList[keptVehicles++] = tracked
 
             const { report, motion } = tracked
             const { mode, route } = tracked.vehicle
@@ -2770,7 +3413,7 @@ export const ShowVehicles = Mount.makeStream(
             const shape = shapeOf(report)
             const plan = planFor(report)
             const predictMs = Math.min(report.maxPredictMs, Math.max(0, now - tracked.clockOffset - report.time))
-            step(motion, report, shape, plan, { predictMs, frameSeconds, isResuming: isResuming || tracked.isAway })
+            step(motion, report, shape, plan, predictMs, frameSeconds, isResuming || tracked.isAway)
             const ringTarget = plan.kind === "stopped" && plan.isAtStop ? 1 : 0
             tracked.ring = tracked.isAway
               ? ringTarget
@@ -2805,10 +3448,10 @@ export const ShowVehicles = Mount.makeStream(
               const cb = color[2] / 255
 
               pushRect(circleBatch, wx, wy, ox, oy, r, r, r, ringWidth, cr, cg, cb, opacity, 1, 1, 1, opacity)
-              nextCircles.push({ id, wx, wy, ox, oy })
+              drawnCircles[drawnCircleCount++] = tracked
 
               if (id === filters.selectedId) {
-                pushSelectionRing(selectedVehicleBatch, wx, wy, ox, oy, MARKER_RADIUS, MARKER_RADIUS)
+                pushSelectionRing(selectedVehicleBatch, wx, wy, ox, oy, MARKER_RADIUS, MARKER_RADIUS, selectionColors, now)
               }
 
               if (heading !== null) {
@@ -2833,22 +3476,19 @@ export const ShowVehicles = Mount.makeStream(
             }
 
             if (lon < west || lon > east || lat < south || lat > north) continue
-            const [sx, sy] = projectDelta(wx, wy, cam)
-            vehiclePlacements.push({
-              kind: "vehicle",
-              id: `vehicle:${id}`,
-              item: tracked,
-              wx,
-              wy,
-              text: route,
-              x: sx,
-              y: sy,
-              halfWidth: route.length <= 1 ? PILL_HALF_HEIGHT : Math.max(PILL_HALF_HEIGHT, textWidth(route) / 2 + PILL_PADDING_X),
-              halfHeight: PILL_HALF_HEIGHT
-            })
+            tracked.wx = wx
+            tracked.wy = wy
+            projectDelta(wx, wy, cam, tracked)
+            tracked.halfWidth = pillHalfWidth(route)
+            tracked.halfHeight = PILL_HALF_HEIGHT
+            vehicleBundles.placed.add(tracked)
           }
+          if (keptVehicles < vehicleList.length) vehicleList.length = keptVehicles
 
-          if (missingShapes.length > 0) queueShapes(missingShapes)
+          if (missingShapes.length > 0) {
+            queueShapes(missingShapes)
+            missingShapes.length = 0
+          }
 
           if (selectedRoute === null && filters.tripRoute !== null) {
             selectedRoute = loadedShape(filters.tripRoute.shape)
@@ -2903,29 +3543,31 @@ export const ShowVehicles = Mount.makeStream(
                     bottom: isWide ? 56 : 40,
                     left: isWide ? 404 : 48
                   },
-                  maxZoom: focusMinZoom(),
+                  maxZoom: STOP_NAME_MIN_ZOOM,
                   duration: 500
                 }
               )
             }
           }
           if (selectedRoute !== drawnRoute) {
+            const routeStartedAt = filters.isDebugOpen ? performance.now() : 0
             drawnRoute = selectedRoute
             routeColor = selectedColor
+            if (selectedRoute !== null) map.setPaintProperty("selected-route", "line-color", `rgb(${routeColor.join(",")})`)
             map.getSource<GeoJSONSource>("selected-route")?.setData({
               type: "FeatureCollection",
               features: selectedRoute === null ? [] : [{
                 type: "Feature",
                 geometry: { type: "LineString", coordinates: shapeCoordinates(selectedRoute) },
-                properties: { color: `rgb(${routeColor.join(",")})` }
+                properties: {}
               }]
             })
+            if (filters.isDebugOpen) frameRouteMs += performance.now() - routeStartedAt
           }
 
+          const stopsStartedAt = filters.isDebugOpen ? performance.now() : 0
           const isShowingAllStops = zoom >= STOP_MIN_ZOOM
           const isShowingStopCodes = zoom >= STOP_NAME_MIN_ZOOM
-          const stopPaddingX = STOP_PADDING_X
-          const stopHalfHeight = STOP_FONT_SIZE / 2 + STOP_PADDING_Y
           const isShowingFaintStops = !isShowingAllStops && zoom >= FAINT_STOP_MIN_ZOOM
           if (isShowingAllStops && !wasShowingAllStops) allStopsShownAt = now
           if (isShowingFaintStops && !wasShowingFaintStops) faintStopsShownAt = now
@@ -2936,621 +3578,357 @@ export const ShowVehicles = Mount.makeStream(
           const isDark = darkScheme.matches
           const stopColors = isDark ? DARK_STOP_COLORS : LIGHT_STOP_COLORS
 
-          // Faint stops (static GPU batch, rebuilt only when visible dot tiles or theme change)
           if (isShowingFaintStops) {
-            const dotZoom = Math.floor(zoom)
-            const visibleDotKeys = tileKeys(west, south, east, north, dotZoom, 0)
-            const faintKey = `${dotZoom}|${stopsVersion}|${isDark}|${visibleDotKeys.join(",")}`
-            if (faintKey !== faintStopsKey) {
-              faintStopsKey = faintKey
+            const isFaintTilesChanged = updateTileRange(dotTileRange, west, south, east, north, Math.floor(zoom), 0)
+            if (isFaintTilesChanged || stopsVersion !== faintStopsVersion || isDark !== faintStopsIsDark) {
+              faintStopsVersion = stopsVersion
+              faintStopsIsDark = isDark
               resetRectBatch(faintBatch, cam.centerWx, cam.centerWy)
-              const nextFaint: Array<readonly [number, number, number, number]> = []
               const br = stopColors.border[0] / 255
               const bg = stopColors.border[1] / 255
               const bb = stopColors.border[2] / 255
-              for (let t = 0; t < visibleDotKeys.length; t++) {
-                const dots = dotTiles.get(visibleDotKeys[t]!)
+              for (let t = 0; t < dotTileRange.keys.length; t++) {
+                const dots = dotTiles.get(dotTileRange.keys[t]!)
                 if (dots === undefined) continue
                 for (let i = 0; i < dots.length; i += 4) {
-                  const lon = dots[i]!
-                  const lat = dots[i + 1]!
-                  const wx = dots[i + 2]!
-                  const wy = dots[i + 3]!
-                  pushRect(faintBatch, wx, wy, 0, 0, FAINT_STOP_RADIUS, FAINT_STOP_RADIUS, FAINT_STOP_RADIUS, 0, br, bg, bb, 1, 0, 0, 0, 0)
-                  nextFaint.push([lon, lat, wx, wy])
+                  pushRect(faintBatch, dots[i + 2]!, dots[i + 3]!, 0, 0, FAINT_STOP_RADIUS, FAINT_STOP_RADIUS, FAINT_STOP_RADIUS, 0, br, bg, bb, 1, 0, 0, 0, 0)
                 }
               }
               faintBatch.version++
-              drawnFaintDots = nextFaint
             }
-          } else if (faintStopsKey !== "") {
-            faintStopsKey = ""
+          } else if (dotTileRange.zoom !== -1) {
+            dotTileRange.zoom = -1
+            dotTileRange.keys = []
             resetRectBatch(faintBatch, cam.centerWx, cam.centerWy)
             faintBatch.version++
-            drawnFaintDots = []
           }
 
-          // Pan-invariant static stop placements: only rebuilt on zoom/bearing/tile-boundary/stop-state changes
-          const visibleStopTileKeys = isShowingAllStops
-            ? tileKeys(west, south, east, north, STOP_TILE_ZOOM, 0)
-            : []
-          const isHubCollapsed = (placeId: string) =>
-            hubStops.has(placeId) &&
-            (isShowingAllStops || placeId === filters.selectedId) &&
-            zoom < (hubExpandZoom.get(placeId) ?? HUB_MIN_ZOOM)
-          const nextStopPlacementsKey = `${visibleStopTileKeys.join(",")}|${zoom}|${bearing}|${stopsVersion}|${isShowingAllStops}|${isShowingStopCodes}|${filters.selectedId ?? ""}`
-          const isPlacementsRebuilt = nextStopPlacementsKey !== staticStopPlacementsKey
+          const selectedStopId = filters.selectedId === null || vehicles.has(filters.selectedId) ? "" : filters.selectedId
+          const isStopTilesChanged = isShowingAllStops && updateTileRange(stopTileRange, west, south, east, north, STOP_TILE_ZOOM, 0)
+          const isPlacementsRebuilt = isStopTilesChanged ||
+            zoom !== placedStopsZoom ||
+            bearing !== placedStopsBearing ||
+            stopsVersion !== placedStopsVersion ||
+            selectedStopId !== placedSelectedStopId
           if (isPlacementsRebuilt) {
-            staticStopPlacementsKey = nextStopPlacementsKey
+            placedStopsZoom = zoom
+            placedStopsBearing = bearing
+            placedStopsVersion = stopsVersion
+            placedSelectedStopId = selectedStopId
+            placementBuild++
             stopAnchorWx = cam.centerWx
             stopAnchorWy = cam.centerWy
-            stopPlacements = []
-            const seenStopIds = new Set<string>()
-            const considerStop = (tracked: TrackedStop) => {
-              const { id } = tracked.stop
-              if (seenStopIds.has(id)) return
-              seenStopIds.add(id)
-              const isHub = hubStops.has(id)
-              const isSelectedStop = id === filters.selectedId || tracked.place === filters.selectedId
-              const isSpecial = routeStops.has(id) || passedStops.has(id) || isSelectedStop
-              const isShown = isHub
-                ? isHubCollapsed(id)
-                : isSpecial || (isShowingAllStops && (tracked.stop.isDetached === true || !isHubCollapsed(tracked.place)))
-              if (!isShown) return
-              const isDetailed = isShowingStopCodes || isSelectedStop
-              const text = isDetailed ? tracked.platform : ""
-              const isDot = text === ""
-              const multiModes = isHub ? hubModes.get(id) : undefined
-              const dotHalfW = multiModes !== undefined
-                ? (multiModes.length === 3 ? 10 : MULTI_HUB_HALF_H)
-                : isHub
-                ? HUB_RADIUS
-                : STOP_RADIUS
-              const dotHalfH = multiModes !== undefined ? MULTI_HUB_HALF_H : isHub ? HUB_RADIUS : STOP_RADIUS
-              let dwx = tracked.wx - stopAnchorWx
-              if (dwx > 0.5) dwx -= 1
-              else if (dwx < -0.5) dwx += 1
-              const dx = dwx * cam.worldSize
-              const dy = (tracked.wy - stopAnchorWy) * cam.worldSize
-              const relX = dx * cam.cosB + dy * cam.sinB
-              const relY = -dx * cam.sinB + dy * cam.cosB
-              stopPlacements.push({
-                kind: "stop",
-                id: `stop:${id}`,
-                item: tracked,
-                text,
-                relX,
-                relY,
-                x: cam.centerScreenX + relX,
-                y: cam.centerScreenY + relY,
-                halfWidth: isDot
-                  ? dotHalfW
-                  : text.length <= 1
-                  ? stopHalfHeight
-                  : Math.max(stopHalfHeight, textWidth(text) * STOP_FONT_SIZE / PILL_FONT_SIZE / 2 + stopPaddingX),
-                halfHeight: isDot ? dotHalfH : stopHalfHeight
-              })
-            }
+            stopBundles.placed.clear()
+            stopDots.clear()
             if (isShowingAllStops) {
-              for (let t = 0; t < visibleStopTileKeys.length; t++) {
-                const entry = stopTileEntries.get(visibleStopTileKeys[t]!)
+              for (let t = 0; t < stopTileRange.keys.length; t++) {
+                const entry = stopTileEntries.get(stopTileRange.keys[t]!)
                 if (entry === undefined) continue
-                for (let i = 0; i < entry.stops.length; i++) considerStop(entry.stops[i]!)
-                for (let i = 0; i < entry.hubs.length; i++) considerStop(entry.hubs[i]!)
+                for (let i = 0; i < entry.stops.length; i++) considerStop(entry.stops[i]!, zoom, isShowingAllStops, isShowingStopCodes)
+                for (let i = 0; i < entry.hubs.length; i++) considerStop(entry.hubs[i]!, zoom, isShowingAllStops, isShowingStopCodes)
               }
             }
-            for (let i = 0; i < specialStops.length; i++) considerStop(specialStops[i]!)
+            for (let i = 0; i < specialStops.length; i++) considerStop(specialStops[i]!, zoom, isShowingAllStops, isShowingStopCodes)
             if (!isShowingAllStops) {
-              for (const id of routeStops) {
-                const s = trackedStops.get(id)
-                if (s !== undefined) considerStop(s)
+              for (let i = 0; i < routeStopIds.length; i++) {
+                const s = trackedStops.get(routeStopIds[i]!)
+                if (s !== undefined) considerStop(s, zoom, isShowingAllStops, isShowingStopCodes)
               }
-              for (const id of passedStops) {
-                const s = trackedStops.get(id)
-                if (s !== undefined) considerStop(s)
+              for (let i = 0; i < passedStopIds.length; i++) {
+                const s = trackedStops.get(passedStopIds[i]!)
+                if (s !== undefined) considerStop(s, zoom, isShowingAllStops, isShowingStopCodes)
               }
               if (filters.selectedId !== null) {
                 const h = hubStops.get(filters.selectedId)
                 if (h !== undefined) {
-                  considerStop(h)
+                  considerStop(h, zoom, isShowingAllStops, isShowingStopCodes)
                 } else {
                   const s = trackedStops.get(filters.selectedId)
                   if (s !== undefined) {
-                    considerStop(s)
+                    considerStop(s, zoom, isShowingAllStops, isShowingStopCodes)
                   } else if (filters.selectedId.startsWith("place:")) {
                     for (const member of trackedStops.values()) {
-                      if (member.place === filters.selectedId) considerStop(member)
+                      if (member.place === filters.selectedId) considerStop(member, zoom, isShowingAllStops, isShowingStopCodes)
                     }
                   }
                 }
               }
             }
+            stopBundles.group(zoom >= GROUP_MIN_ZOOM)
           }
-
-          const stopStyle = `${stopsVersion}|${routeColor[0]},${routeColor[1]},${routeColor[2]}|${isDark}|${renderer.atlasGeneration}`
-          const nextStopRenderKey = `${nextStopPlacementsKey}|${stopStyle}`
-          const isPlacementDetailed = (p: StopPlacement) =>
-            isShowingStopCodes || p.item.stop.id === filters.selectedId || p.item.place === filters.selectedId
-          const bundledStops = isShowingStopCodes ? stopPlacements : stopPlacements.filter(isPlacementDetailed)
-          const stopDots = isShowingStopCodes ? [] : stopPlacements.filter((p) => !isPlacementDetailed(p))
 
           let hasActiveStopSlide = false
-          if (isPlacementsRebuilt) {
-            if (zoom >= GROUP_MIN_ZOOM && bundledStops.length > 0) {
-              const grouped = groupOverlapping(bundledStops, staticStopLinked)
-              staticStopGroups = grouped.groups
-              staticStopLinked = grouped.linked
-            } else {
-              staticStopGroups = bundledStops.map((placement) => [placement])
-              if (staticStopLinked.size > 0) staticStopLinked = new Set<string>()
-            }
-          }
           if (isPlacementsRebuilt || wasActiveStopSlide) {
-            for (let i = 0; i < stopDots.length; i++) {
-              if (slideToZero(stopDots[i]!.item, now, isResuming)) hasActiveStopSlide = true
+            for (let i = 0; i < stopDots.count; i++) {
+              if (slideToZero(stopDots.items[i]!, now, isResuming)) hasActiveStopSlide = true
             }
-            const arrangedStops = arrangeStopBundles(staticStopGroups, now, isResuming)
-            staticStopGroups = arrangedStops.arranged
-            if (arrangedStops.hasActiveStopSlide) hasActiveStopSlide = true
+            const { grouped, roots } = stopBundles
+            for (let r = 0; r < roots.count; r++) {
+              const root = roots.items[r]!
+              if (arrangeStopBundle(grouped.items, root.groupStart, root.groupEnd, now, isResuming)) hasActiveStopSlide = true
+            }
           }
 
-          const needsStopRebuild = nextStopRenderKey !== staticStopRenderKey || hasActiveStopSlide || wasActiveStopSlide
+          const atlasGeneration = renderer.atlasGeneration
+          const needsStopRebuild = isStopBatchStale ||
+            isPlacementsRebuilt ||
+            routeColor !== stopBatchRouteColor ||
+            isDark !== stopBatchIsDark ||
+            atlasGeneration !== stopBatchAtlasGeneration ||
+            hasActiveStopSlide ||
+            wasActiveStopSlide
           wasActiveStopSlide = hasActiveStopSlide
 
-          const placeBoxes = needsStopRebuild
-            ? new Map<string, Array<{ stopId: string; count: number; priority: number; wx: number; wy: number; name: string; x: number; y: number; left: number; right: number; top: number; bottom: number }>>()
-            : null
-          const stopIconBoxes: Array<{ left: number; right: number; top: number; bottom: number }> | null = needsStopRebuild ? [] : null
-          const nextStopHits: Array<StopHit> | null = needsStopRebuild ? [] : null
-
           if (needsStopRebuild) {
-            selectedStopMarks = []
+            batchBuild++
+            stopHits.clear()
+            selectedStopMarks.clear()
+            placeBoxes.clear()
+            stopIconBoxes.clear()
             resetArrowBatch(stopArrowBatch, stopAnchorWx, stopAnchorWy)
             resetRectBatch(stopDotBatch, stopAnchorWx, stopAnchorWy)
             resetRectBatch(stopRectBatch, stopAnchorWx, stopAnchorWy)
             resetTextBatch(stopCodeBatch, stopAnchorWx, stopAnchorWy)
             resetTextBatch(stopNameBatch, stopAnchorWx, stopAnchorWy)
+            for (let i = 0; i < stopDots.count; i++) emitStop(stopDots.items[i]!, isDark, bearing, isShowingStopCodes)
+            const { grouped } = stopBundles
+            for (let i = 0; i < grouped.count; i++) {
+              const p = grouped.items[i]!
+              emitStop(p, isDark, bearing, isShowingStopCodes)
+              const left = p.relX + p.offset[0] - p.halfWidth
+              const right = p.relX + p.offset[0] + p.halfWidth
+              const top = p.relY + p.offset[1] - p.halfHeight
+              const bottom = p.relY + p.offset[1] + p.halfHeight
+              stopIconBoxes.add(left, right, top, bottom)
+              const isSelectedStop = p.stop.id === filters.selectedId || p.place === filters.selectedId
+              const priority = isSelectedStop ? Number.MAX_SAFE_INTEGER : STOP_LABEL_PRIORITY[p.stop.mode ?? "bus"] ?? 1
+              const stored = firstPlaceBoxes.get(p.place)
+              const firstBox = stored !== undefined && stored.batchBuild === batchBuild && stored.place === p.place ? stored : null
+              let near: PlaceBox | null = null
+              for (let box = firstBox; box !== null; box = box.nextInPlace) {
+                if (
+                  left - box.right < PLACE_LABEL_GAP_PIXELS && box.left - right < PLACE_LABEL_GAP_PIXELS &&
+                  top - box.bottom < PLACE_LABEL_GAP_PIXELS && box.top - bottom < PLACE_LABEL_GAP_PIXELS
+                ) {
+                  near = box
+                  break
+                }
+              }
+              if (near === null) {
+                const box = placeBoxes.reuse(newPlaceBox)
+                box.stopId = p.stop.id
+                box.place = p.place
+                box.name = p.placeName
+                box.count = 1
+                box.priority = priority
+                box.wx = p.wx
+                box.wy = p.wy
+                box.x = p.relX
+                box.y = p.relY
+                box.left = left
+                box.right = right
+                box.top = top
+                box.bottom = bottom
+                box.order = placeBoxes.count
+                box.batchBuild = batchBuild
+                box.nextInPlace = null
+                if (firstBox === null) {
+                  box.placeOrder = box.order
+                  box.lastInPlace = box
+                  firstPlaceBoxes.set(p.place, box)
+                } else {
+                  box.placeOrder = firstBox.placeOrder
+                  box.lastInPlace = null
+                  firstBox.lastInPlace!.nextInPlace = box
+                  firstBox.lastInPlace = box
+                }
+                continue
+              }
+              near.count++
+              if (priority > near.priority) near.priority = priority
+              near.left = Math.min(near.left, left)
+              near.right = Math.max(near.right, right)
+              near.top = Math.min(near.top, top)
+              near.bottom = Math.max(near.bottom, bottom)
+            }
           }
 
-          const emitStopPlacement = (placement: StopPlacement) => {
-            const { stop, wx, wy, offset } = placement.item
-            const isSelected = stop.id === filters.selectedId || stop.place === filters.selectedId
-            const isOnRoute = routeStops.has(stop.id)
-            const isPassed = passedStops.has(stop.id)
-            const isHub = hubStops.has(stop.id)
-            const mode = stop.mode ?? "bus"
-            const modeBorder = isDark
-              ? (MODE_COLORS[mode] === undefined ? stopColors.border : mixColor(stopColors.border, MODE_COLORS[mode], DARK_STOP_MODE_MIX))
-              : (LIGHT_STOP_MODE_COLORS[mode] ?? stopColors.border)
-            const fillColor = isSelected ? stopColors.selectedFill : stopColors.fill
-            const borderColor = isSelected ? stopColors.selectedBorder : isOnRoute ? routeColor : isPassed ? stopColors.passed : modeBorder
-            const textColor = isSelected ? stopColors.selectedText : stopColors.text
-            const borderWidth = isOnRoute ? ROUTE_STOP_BORDER_WIDTH : isPassed ? PASSED_STOP_BORDER_WIDTH : isHub ? HUB_BORDER_WIDTH : STOP_BORDER_WIDTH
-            const fr = fillColor[0] / 255
-            const fg = fillColor[1] / 255
-            const fb = fillColor[2] / 255
-            const br = borderColor[0] / 255
-            const bg = borderColor[1] / 255
-            const bb = borderColor[2] / 255
-            const ox = offset[0]
-            const oy = offset[1]
-            let halfW: number
-            let halfH: number
+          if (filters.isDebugOpen) frameStopsMs += performance.now() - stopsStartedAt
+          vehicleBundles.group(zoom >= GROUP_MIN_ZOOM)
+          const vehicleGroups = vehicleBundles.grouped
+          const vehicleRoots = vehicleBundles.roots
+          for (let r = 0; r < vehicleRoots.count; r++) {
+            const root = vehicleRoots.items[r]!
+            arrangeVehicleBundle(vehicleGroups.items, root.groupStart, root.groupEnd, now, isResuming)
+          }
 
-            if (isHub) {
-              const multiModes = hubModes.get(stop.id)
-              if (multiModes !== undefined && multiModes.length > 1) {
-                halfW = multiModes.length === 3 ? 10 : MULTI_HUB_HALF_H
-                halfH = MULTI_HUB_HALF_H
-                const frameBorder = isSelected ? stopColors.selectedBorder : stopColors.border
-                pushRect(
-                  stopRectBatch,
-                  wx,
-                  wy,
-                  ox,
-                  oy,
-                  halfW,
-                  halfH,
-                  MULTI_HUB_CORNER_RADIUS,
-                  MULTI_HUB_BORDER_WIDTH,
-                  fr,
-                  fg,
-                  fb,
-                  1,
-                  frameBorder[0] / 255,
-                  frameBorder[1] / 255,
-                  frameBorder[2] / 255,
-                  1
-                )
-                const patchColor = (m: Mode) => MODE_COLORS[m] ?? OTHER_COLOR
-                if (multiModes.length === 2) {
-                  for (let i = 0; i < 2; i++) {
-                    const pc = patchColor(multiModes[i]!)
-                    pushRect(
-                      stopRectBatch,
-                      wx,
-                      wy,
-                      ox + (i === 0 ? -2.9 : 2.9),
-                      oy,
-                      2.3,
-                      5.2,
-                      1.6,
-                      0,
-                      pc[0] / 255,
-                      pc[1] / 255,
-                      pc[2] / 255,
-                      1,
-                      0,
-                      0,
-                      0,
-                      0
-                    )
-                  }
-                } else if (multiModes.length === 3) {
-                  for (let i = 0; i < 3; i++) {
-                    const pc = patchColor(multiModes[i]!)
-                    pushRect(
-                      stopRectBatch,
-                      wx,
-                      wy,
-                      ox + (i - 1) * 4.2,
-                      oy,
-                      1.6,
-                      5.2,
-                      1.3,
-                      0,
-                      pc[0] / 255,
-                      pc[1] / 255,
-                      pc[2] / 255,
-                      1,
-                      0,
-                      0,
-                      0,
-                      0
-                    )
-                  }
-                } else {
-                  const shown = Math.min(4, multiModes.length)
-                  for (let i = 0; i < shown; i++) {
-                    const pc = patchColor(multiModes[i]!)
-                    const col = i % 2
-                    const row = Math.floor(i / 2)
-                    pushRect(
-                      stopRectBatch,
-                      wx,
-                      wy,
-                      ox + (col === 0 ? -2.8 : 2.8),
-                      oy + (row === 0 ? -2.8 : 2.8),
-                      2.2,
-                      2.2,
-                      1.2,
-                      0,
-                      pc[0] / 255,
-                      pc[1] / 255,
-                      pc[2] / 255,
-                      1,
-                      0,
-                      0,
-                      0,
-                      0
-                    )
-                  }
-                }
-              } else {
-                halfW = HUB_RADIUS
-                halfH = HUB_RADIUS
-                pushRect(stopRectBatch, wx, wy, ox, oy, halfW, halfH, HUB_CORNER_RADIUS, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
-              }
-            } else if (placement.text === "") {
-              halfW = STOP_RADIUS
-              halfH = STOP_RADIUS
-              pushRect(stopDotBatch, wx, wy, ox, oy, halfW, halfH, halfW, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
-            } else {
-              halfW = placement.halfWidth
-              halfH = placement.halfHeight
-              pushRect(stopRectBatch, wx, wy, ox, oy, halfW, halfH, stopHalfHeight, borderWidth, fr, fg, fb, 1, br, bg, bb, 1)
-              const glyph = renderer.getLabel(placement.text, "stopCode")
-              pushText(
-                stopCodeBatch,
-                wx,
-                wy,
-                ox,
-                oy,
-                glyph.halfW,
-                glyph.halfH,
-                glyph.u0,
-                glyph.v0,
-                glyph.u1,
-                glyph.v1,
-                textColor[0] / 255,
-                textColor[1] / 255,
-                textColor[2] / 255,
-                1
-              )
+          for (let i = 0; i < vehicleGroups.count; i++) {
+            const tracked = vehicleGroups.items[i]!
+            const { heading } = tracked.motion
+            const wx = tracked.wx
+            const wy = tracked.wy
+            const color = tracked.vehicle.status === "ended" ? ENDED_COLOR : MODE_COLORS[tracked.vehicle.mode] ?? OTHER_COLOR
+            const isOffLine = filters.routeLine !== null && (tracked.vehicle.mode !== filters.routeLine.mode || tracked.vehicle.route !== filters.routeLine.route)
+            const opacity = (1 - (1 - tracked.shown) ** 3) * (isOffLine ? OFF_LINE_OPACITY : 1)
+            const ringWidth = RING_WIDTH + (AT_STOP_RING_WIDTH - RING_WIDTH) * tracked.ring
+            const ox = tracked.offset[0]
+            const oy = tracked.offset[1]
+            const cr = color[0] / 255
+            const cg = color[1] / 255
+            const cb = color[2] / 255
+
+            const isOpaquePill = opacity >= 0.99
+            const targetRectBatch = isOpaquePill ? pillRectBatch : fadingPillRectBatch
+            const targetTextBatch = isOpaquePill ? pillTextBatch : fadingPillTextBatch
+            pushRect(
+              targetRectBatch,
+              wx,
+              wy,
+              ox,
+              oy,
+              tracked.halfWidth,
+              tracked.halfHeight,
+              tracked.halfHeight,
+              ringWidth,
+              cr,
+              cg,
+              cb,
+              opacity,
+              1,
+              1,
+              1,
+              opacity
+            )
+            const glyph = renderer.getLabel(tracked.vehicle.route, "pill")
+            pushText(
+              targetTextBatch,
+              wx,
+              wy,
+              ox,
+              oy,
+              glyph.halfW,
+              glyph.halfH,
+              glyph.u0,
+              glyph.v0,
+              glyph.u1,
+              glyph.v1,
+              1,
+              1,
+              1,
+              opacity
+            )
+            drawnPills[drawnPillCount++] = tracked
+
+            if (tracked.vehicle.id === filters.selectedId) {
+              pushSelectionRing(selectedVehicleBatch, wx, wy, ox, oy, tracked.halfWidth, tracked.halfHeight, selectionColors, now)
             }
-            if (!isHub && (isShowingStopCodes || isSelected) && stop.heading !== undefined) {
-              const angle = (stop.heading - bearing) * Math.PI / 180
+
+            if (heading !== null) {
+              const angle = (heading - bearing) * Math.PI / 180
               const eastDir = Math.sin(angle)
               const northDir = Math.cos(angle)
-              const straight = Math.max(0, halfW - halfH)
-              const sideReach = Math.abs(northDir) > 1e-4 ? halfH / Math.abs(northDir) : Infinity
+              const straight = tracked.halfWidth - tracked.halfHeight
+              const sideReach = tracked.halfHeight / Math.abs(northDir)
               const reach = sideReach * Math.abs(eastDir) <= straight
                 ? sideReach
-                : straight * Math.abs(eastDir) + Math.sqrt(Math.max(0, halfH ** 2 - (straight * northDir) ** 2))
-              const arrowSize = placement.text === "" ? 4.2 : 4.8
+                : straight * Math.abs(eastDir) + Math.sqrt(tracked.halfHeight ** 2 - (straight * northDir) ** 2)
               pushArrow(
-                stopArrowBatch,
+                arrowBatch,
                 wx,
                 wy,
-                ox + eastDir * (reach - 1.2),
-                oy - northDir * (reach - 1.2),
+                ox + eastDir * (reach - ARROW_OVERLAP_PIXELS),
+                oy - northDir * (reach - ARROW_OVERLAP_PIXELS),
                 angle,
-                arrowSize,
-                br,
-                bg,
-                bb,
-                0.9
-              )
-            }
-            nextStopHits!.push({ id: stop.id, isLabel: false, wx, wy, ox, oy, halfW, halfH })
-            if (isSelected) selectedStopMarks.push({ wx, wy, ox, oy, halfW, halfH })
-          }
-
-          if (needsStopRebuild) {
-            for (let i = 0; i < stopDots.length; i++) emitStopPlacement(stopDots[i]!)
-            for (let g = 0; g < staticStopGroups.length; g++) {
-              const group = staticStopGroups[g]!
-              for (let pIdx = 0; pIdx < group.length; pIdx++) {
-                const p = group[pIdx]!
-                emitStopPlacement(p)
-                if (!isPlacementDetailed(p)) continue
-                const left = p.relX + p.item.offset[0] - p.halfWidth
-                const right = p.relX + p.item.offset[0] + p.halfWidth
-                const top = p.relY + p.item.offset[1] - p.halfHeight
-                const bottom = p.relY + p.item.offset[1] + p.halfHeight
-                stopIconBoxes!.push({ left, right, top, bottom })
-                const { item, relX, relY } = p
-                const isSelectedStop = item.stop.id === filters.selectedId || item.place === filters.selectedId
-                const priority = isSelectedStop ? Number.MAX_SAFE_INTEGER : STOP_LABEL_PRIORITY[item.stop.mode ?? "bus"] ?? 1
-                let boxes = placeBoxes!.get(item.place)
-                if (boxes === undefined) {
-                  boxes = []
-                  placeBoxes!.set(item.place, boxes)
-                }
-                let near: (typeof boxes)[number] | undefined
-                for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
-                  const box = boxes[bIdx]!
-                  if (
-                    left - box.right < PLACE_LABEL_GAP_PIXELS && box.left - right < PLACE_LABEL_GAP_PIXELS &&
-                    top - box.bottom < PLACE_LABEL_GAP_PIXELS && box.top - bottom < PLACE_LABEL_GAP_PIXELS
-                  ) {
-                    near = box
-                    break
-                  }
-                }
-                if (near === undefined) {
-                  boxes.push({ stopId: item.stop.id, count: 1, priority, wx: item.wx, wy: item.wy, name: item.placeName, x: relX, y: relY, left, right, top, bottom })
-                  continue
-                }
-                near.count++
-                if (priority > near.priority) near.priority = priority
-                near.left = Math.min(near.left, left)
-                near.right = Math.max(near.right, right)
-                near.top = Math.min(near.top, top)
-                near.bottom = Math.max(near.bottom, bottom)
-              }
-            }
-          }
-
-          let vehicleGroups: ReadonlyArray<ReadonlyArray<VehiclePlacement>>
-          if (zoom >= GROUP_MIN_ZOOM && vehiclePlacements.length > 0) {
-            const grouped = groupOverlapping(vehiclePlacements, linkedPairs)
-            vehicleGroups = grouped.groups
-            linkedPairs = grouped.linked
-          } else {
-            vehicleGroups = vehiclePlacements.map((placement) => [placement])
-            if (linkedPairs.size > 0) linkedPairs = new Set<string>()
-          }
-          const arrangedVehicles = arrangeVehicleBundles(vehicleGroups, now, isResuming)
-
-          for (let g = 0; g < arrangedVehicles.length; g++) {
-            const group = arrangedVehicles[g]!
-            for (let pIdx = 0; pIdx < group.length; pIdx++) {
-              const placement = group[pIdx]!
-              const tracked = placement.item
-              const { heading } = tracked.motion
-              const wx = placement.wx
-              const wy = placement.wy
-              const color = tracked.vehicle.status === "ended" ? ENDED_COLOR : MODE_COLORS[tracked.vehicle.mode] ?? OTHER_COLOR
-              const isOffLine = filters.routeLine !== null && (tracked.vehicle.mode !== filters.routeLine.mode || tracked.vehicle.route !== filters.routeLine.route)
-              const opacity = (1 - (1 - tracked.shown) ** 3) * (isOffLine ? OFF_LINE_OPACITY : 1)
-              const ringWidth = RING_WIDTH + (AT_STOP_RING_WIDTH - RING_WIDTH) * tracked.ring
-              const ox = tracked.offset[0]
-              const oy = tracked.offset[1]
-              const cr = color[0] / 255
-              const cg = color[1] / 255
-              const cb = color[2] / 255
-
-              const isOpaquePill = opacity >= 0.99
-              const targetRectBatch = isOpaquePill ? pillRectBatch : fadingPillRectBatch
-              const targetTextBatch = isOpaquePill ? pillTextBatch : fadingPillTextBatch
-              pushRect(
-                targetRectBatch,
-                wx,
-                wy,
-                ox,
-                oy,
-                placement.halfWidth,
-                placement.halfHeight,
-                placement.halfHeight,
-                ringWidth,
+                tracked.halfHeight * ARROW_LENGTH_RATIO,
                 cr,
                 cg,
                 cb,
-                opacity,
-                1,
-                1,
-                1,
                 opacity
               )
-              const glyph = renderer.getLabel(placement.text, "pill")
-              pushText(
-                targetTextBatch,
-                wx,
-                wy,
-                ox,
-                oy,
-                glyph.halfW,
-                glyph.halfH,
-                glyph.u0,
-                glyph.v0,
-                glyph.u1,
-                glyph.v1,
-                1,
-                1,
-                1,
-                opacity
-              )
-              nextPills.push({
-                id: tracked.vehicle.id,
-                wx,
-                wy,
-                ox,
-                oy,
-                halfW: placement.halfWidth,
-                halfH: placement.halfHeight
-              })
-
-              if (tracked.vehicle.id === filters.selectedId) {
-                pushSelectionRing(selectedVehicleBatch, wx, wy, ox, oy, placement.halfWidth, placement.halfHeight)
-              }
-
-              if (heading !== null) {
-                const angle = (heading - bearing) * Math.PI / 180
-                const eastDir = Math.sin(angle)
-                const northDir = Math.cos(angle)
-                const straight = placement.halfWidth - placement.halfHeight
-                const sideReach = placement.halfHeight / Math.abs(northDir)
-                const reach = sideReach * Math.abs(eastDir) <= straight
-                  ? sideReach
-                  : straight * Math.abs(eastDir) + Math.sqrt(placement.halfHeight ** 2 - (straight * northDir) ** 2)
-                pushArrow(
-                  arrowBatch,
-                  wx,
-                  wy,
-                  ox + eastDir * (reach - ARROW_OVERLAP_PIXELS),
-                  oy - northDir * (reach - ARROW_OVERLAP_PIXELS),
-                  angle,
-                  placement.halfHeight * ARROW_LENGTH_RATIO,
-                  cr,
-                  cg,
-                  cb,
-                  opacity
-                )
-              }
             }
           }
 
           if (needsStopRebuild) {
-            const labelBoxes: Array<{ left: number; right: number; top: number; bottom: number }> = []
+            const labelsStartedAt = filters.isDebugOpen ? performance.now() : 0
+            labelBoxes.clear()
             const nameStyle = isDark ? "stopNameDark" : "stopNameLight"
             let newStopLabels = 0
             let hasPendingStopLabels = false
-            const overlapsAny = (
-              box: { left: number; right: number; top: number; bottom: number },
-              others: ReadonlyArray<{ left: number; right: number; top: number; bottom: number }>
-            ) => {
-              for (let i = 0; i < others.length; i++) {
-                const other = others[i]!
-                if (box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom) {
-                  return true
-                }
+            sortSlice(placeBoxes.items, 0, placeBoxes.count, byLabelPriority)
+            for (let c = 0; c < placeBoxes.count; c++) {
+              const box = placeBoxes.items[c]!
+              const halfWidth = textWidth(box.name) * STOP_NAME_SIZE / PILL_FONT_SIZE / 2
+              const midX = (box.left + box.right) / 2
+              const labelLeft = midX - halfWidth
+              const labelRight = midX + halfWidth
+              const belowTop = box.bottom + STOP_NAME_GAP_PIXELS
+              const aboveTop = box.top - STOP_NAME_GAP_PIXELS - STOP_NAME_SIZE
+              const isBelowClear = !labelBoxes.overlaps(labelLeft, labelRight, belowTop, belowTop + STOP_NAME_SIZE)
+              const isAboveClear = !labelBoxes.overlaps(labelLeft, labelRight, aboveTop, aboveTop + STOP_NAME_SIZE)
+              let labelTop: number
+              if (isBelowClear && !stopIconBoxes.overlaps(labelLeft, labelRight, belowTop, belowTop + STOP_NAME_SIZE)) {
+                labelTop = belowTop
+              } else if (isAboveClear && !stopIconBoxes.overlaps(labelLeft, labelRight, aboveTop, aboveTop + STOP_NAME_SIZE)) {
+                labelTop = aboveTop
+              } else if (isBelowClear) {
+                labelTop = belowTop
+              } else if (isAboveClear) {
+                labelTop = aboveTop
+              } else {
+                continue
               }
-              return false
-            }
-            const labelCandidates: Array<{ placeId: string; box: { stopId: string; count: number; priority: number; wx: number; wy: number; name: string; x: number; y: number; left: number; right: number; top: number; bottom: number } }> = []
-            for (const [placeId, boxes] of placeBoxes!.entries()) {
-              for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
-                labelCandidates.push({ placeId, box: boxes[bIdx]! })
-              }
-            }
-            labelCandidates.sort((a, b) => b.box.priority - a.box.priority)
-            for (let cIdx = 0; cIdx < labelCandidates.length; cIdx++) {
-              const { placeId, box: placeBox } = labelCandidates[cIdx]!
-              const { stopId, count, wx, wy, name, x, y, left, right, top, bottom } = placeBox
-              const halfWidth = textWidth(name) * STOP_NAME_SIZE / PILL_FONT_SIZE / 2
-              const midX = (left + right) / 2
-              const below = {
-                left: midX - halfWidth,
-                right: midX + halfWidth,
-                top: bottom + STOP_NAME_GAP_PIXELS,
-                bottom: bottom + STOP_NAME_GAP_PIXELS + STOP_NAME_SIZE
-              }
-              const above = {
-                left: midX - halfWidth,
-                right: midX + halfWidth,
-                top: top - STOP_NAME_GAP_PIXELS - STOP_NAME_SIZE,
-                bottom: top - STOP_NAME_GAP_PIXELS
-              }
-              const belowLabelClear = !overlapsAny(below, labelBoxes)
-              const aboveLabelClear = !overlapsAny(above, labelBoxes)
-              let chosen: typeof below | null = null
-              if (belowLabelClear && !overlapsAny(below, stopIconBoxes!)) {
-                chosen = below
-              } else if (aboveLabelClear && !overlapsAny(above, stopIconBoxes!)) {
-                chosen = above
-              } else if (belowLabelClear) {
-                chosen = below
-              } else if (aboveLabelClear) {
-                chosen = above
-              }
-              if (chosen === null) continue
-              labelBoxes.push(chosen)
-              if (!renderer.hasLabel(name, nameStyle)) {
+              labelBoxes.add(labelLeft, labelRight, labelTop, labelTop + STOP_NAME_SIZE)
+              if (!renderer.hasLabel(box.name, nameStyle)) {
                 if (newStopLabels >= MAX_NEW_LABELS_PER_FRAME) {
                   hasPendingStopLabels = true
                   continue
                 }
                 newStopLabels++
               }
-              const glyph = renderer.getLabel(name, nameStyle)
-              const ox = midX - x
-              const oy = chosen.top + STOP_NAME_SIZE / 2 - y
-              pushText(stopNameBatch, wx, wy, ox, oy, glyph.halfW, glyph.halfH, glyph.u0, glyph.v0, glyph.u1, glyph.v1, 1, 1, 1, 1)
-              nextStopHits!.push({ id: count > 1 ? placeId : stopId, isLabel: true, wx, wy, ox, oy, halfW: halfWidth, halfH: STOP_NAME_SIZE / 2 })
+              const glyph = renderer.getLabel(box.name, nameStyle)
+              const ox = midX - box.x
+              const oy = labelTop + STOP_NAME_SIZE / 2 - box.y
+              pushText(stopNameBatch, box.wx, box.wy, ox, oy, glyph.halfW, glyph.halfH, glyph.u0, glyph.v0, glyph.u1, glyph.v1, 1, 1, 1, 1)
+              const hit = stopHits.reuse(newStopHit)
+              hit.id = box.count > 1 ? box.place : box.stopId
+              hit.isLabel = true
+              hit.wx = box.wx
+              hit.wy = box.wy
+              hit.ox = ox
+              hit.oy = oy
+              hit.halfW = halfWidth
+              hit.halfH = STOP_NAME_SIZE / 2
             }
-            if (!hasPendingStopLabels) staticStopRenderKey = nextStopRenderKey
+            isStopBatchStale = hasPendingStopLabels
+            stopBatchRouteColor = routeColor
+            stopBatchIsDark = isDark
+            stopBatchAtlasGeneration = atlasGeneration
             stopArrowBatch.version++
             stopDotBatch.version++
             stopRectBatch.version++
             stopCodeBatch.version++
             stopNameBatch.version++
-            drawnStopHits = nextStopHits!
+            if (filters.isDebugOpen) frameStopsMs += performance.now() - labelsStartedAt
           }
 
-          drawnCircles = nextCircles
-          drawnPills = nextPills
-          drawnVehicleCount = nextPills.length + nextCircles.length
+          drawnVehicleCount = drawnPillCount + drawnCircleCount
 
-          // User location dot
           const targetLocation = myLocation[0]
           if (targetLocation !== undefined) {
-            if (shownLocation === null) locationAddedAt = now
-            const glide = 1 - Math.exp(-frameSeconds / LOCATION_GLIDE_SECONDS)
-            const from = shownLocation ?? targetLocation
-            shownLocation = {
-              position: [
-                from.position[0] + (targetLocation.position[0] - from.position[0]) * glide,
-                from.position[1] + (targetLocation.position[1] - from.position[1]) * glide
-              ],
-              accuracy: from.accuracy + (targetLocation.accuracy - from.accuracy) * glide
+            if (shownLocation === null) {
+              locationAddedAt = now
+              shownLocation = { lon: targetLocation.position[0], lat: targetLocation.position[1], accuracy: targetLocation.accuracy }
             }
+            const glide = 1 - Math.exp(-frameSeconds / LOCATION_GLIDE_SECONDS)
+            shownLocation.lon += (targetLocation.position[0] - shownLocation.lon) * glide
+            shownLocation.lat += (targetLocation.position[1] - shownLocation.lat) * glide
+            shownLocation.accuracy += (targetLocation.accuracy - shownLocation.accuracy) * glide
           }
           resetRectBatch(locationAccuracyBatch, cam.centerWx, cam.centerWy)
           resetRectBatch(locationDotBatch, cam.centerWx, cam.centerWy)
           if (shownLocation !== null) {
-            const locWx = worldX(shownLocation.position[0])
-            const locWy = worldY(shownLocation.position[1])
+            const locWx = worldX(shownLocation.lon)
+            const locWy = worldY(shownLocation.lat)
             const locationOpacity = 1 - (1 - Math.min(1, (now - locationAddedAt) / FADE_MS)) ** 3
             const locationScale = APPEAR_SCALE + (1 - APPEAR_SCALE) * locationOpacity
             const accuracyOpacity = Math.min(1, Math.max(0,
@@ -3560,7 +3938,7 @@ export const ShowVehicles = Mount.makeStream(
             const lg = LOCATION_COLOR[1] / 255
             const lb = LOCATION_COLOR[2] / 255
             if (accuracyOpacity > 0) {
-              const metersPerPixel = EARTH_CIRCUMFERENCE_METERS * Math.cos(shownLocation.position[1] * Math.PI / 180) / cam.worldSize
+              const metersPerPixel = EARTH_CIRCUMFERENCE_METERS * Math.cos(shownLocation.lat * Math.PI / 180) / cam.worldSize
               const accRadiusPx = shownLocation.accuracy / metersPerPixel
               const accAlpha = accuracyOpacity * locationOpacity
               pushRect(
@@ -3611,11 +3989,12 @@ export const ShowVehicles = Mount.makeStream(
           }
 
           const atlasResetThisFrame = renderer.atlasGeneration !== atlasGenStart
-          for (const mark of selectedStopMarks) {
-            pushSelectionRing(selectedStopBatch, mark.wx, mark.wy, mark.ox, mark.oy, mark.halfW, mark.halfH)
+          for (let i = 0; i < selectedStopMarks.count; i++) {
+            const mark = selectedStopMarks.items[i]!
+            pushSelectionRing(selectedStopBatch, mark.wx, mark.wy, mark.ox, mark.oy, mark.halfW, mark.halfH, selectionColors, now)
           }
           if (atlasResetThisFrame) {
-            staticStopRenderKey = ""
+            isStopBatchStale = true
           }
 
           circleBatch.version++
@@ -3629,7 +4008,6 @@ export const ShowVehicles = Mount.makeStream(
           locationAccuracyBatch.version++
           locationDotBatch.version++
 
-          // Render all batches in exact visual stacking order
           renderer.beginFrame(cam)
           const stopLayerOpacity = isShowingAllStops ? stopsOpacity : 1
           renderer.drawRects(faintBatch, cam, FAINT_STOP_OPACITY * faintStopsOpacity)
@@ -3649,21 +4027,42 @@ export const ShowVehicles = Mount.makeStream(
           renderer.drawRects(selectedVehicleBatch, cam, 1)
           renderer.drawRects(locationDotBatch, cam, 1)
 
-          const drawElapsed = performance.now() - drawStartedAt
-          const drawBucket = bucketAt(now)
-          if (drawElapsed > drawBucket.maxDrawMs) drawBucket.maxDrawMs = drawElapsed
+          if (filters.isDebugOpen) {
+            const drawElapsed = performance.now() - drawStartedAt
+            frameOursMs += drawElapsed
+            if (fromMapRender) frameMapMs -= drawElapsed
+            const drawBucket = bucketAt(now)
+            if (drawElapsed > drawBucket.maxDrawMs) drawBucket.maxDrawMs = drawElapsed
+          }
+
+          updateCamera()
+          const shownPadBottom = view.padBottom
+          if (shownPadBottom !== padBottom && !isGestureActive()) {
+            const isPaddingClose = Math.abs(padBottom - shownPadBottom) < 0.5 || reducedMotion.matches
+            const paddingAlpha = 1 - Math.exp(-Math.max(frameSeconds, 1 / 120) / 0.12)
+            map.jumpTo({
+              padding: {
+                top: 0,
+                right: 0,
+                bottom: isPaddingClose ? padBottom : shownPadBottom + (padBottom - shownPadBottom) * paddingAlpha,
+                left: 0
+              }
+            })
+          }
 
           if (filters.isFollowing && filters.selectedId !== null && !isGestureActive()) {
             const followed = vehicles.get(filters.selectedId)
             if (followed !== undefined) {
-              const c = map.getCenter()
+              updateCamera()
+              const centerLng = view.centerLng
+              const centerLat = view.centerLat
               const targetLon = followed.motion.lon
               const targetLat = followed.motion.lat
-              const distM = metersBetweenPoints([c.lng, c.lat], [targetLon, targetLat])
+              const distM = metersBetween(centerLng, centerLat, targetLon, targetLat)
               if (!followLocked && distM < 0.5) followLocked = true
               const alpha = followLocked || isResuming ? 1 : 1 - Math.exp(-Math.max(frameSeconds, 1 / 120) / 0.12)
-              const nextLon = followLocked ? targetLon : c.lng + (targetLon - c.lng) * alpha
-              const nextLat = followLocked ? targetLat : c.lat + (targetLat - c.lat) * alpha
+              const nextLon = followLocked ? targetLon : centerLng + (targetLon - centerLng) * alpha
+              const nextLat = followLocked ? targetLat : centerLat + (targetLat - centerLat) * alpha
               let nextZoom: number | undefined
               if (followTargetZoom !== null) {
                 const zDiff = followTargetZoom - zoom
@@ -3676,8 +4075,8 @@ export const ShowVehicles = Mount.makeStream(
               }
               if (
                 nextZoom !== undefined ||
-                Math.abs(c.lng - nextLon) > 1e-8 ||
-                Math.abs(c.lat - nextLat) > 1e-8
+                Math.abs(centerLng - nextLon) > 1e-8 ||
+                Math.abs(centerLat - nextLat) > 1e-8
               ) {
                 map.jumpTo(nextZoom !== undefined ? { center: [nextLon, nextLat], zoom: nextZoom } : { center: [nextLon, nextLat] })
               }
@@ -3686,7 +4085,38 @@ export const ShowVehicles = Mount.makeStream(
         }
 
         renderFrame = doRender
+        let lastFrameAt = 0
+        let averageGapMs = 16
         let frame = requestAnimationFrame(function draw(now) {
+          if (filters.isDebugOpen) {
+            const gapMs = now - lastFrameAt
+            if (gapMs > averageGapMs * SLOW_FRAME_RATIO && gapMs < 1000) {
+              slowFrames = [
+                { at: now, gapMs, oursMs: frameOursMs, mapMs: frameMapMs, tiles: frameTiles, domChanges: frameDomChanges, textMs: frameTextMs, stopsMs: frameStopsMs, camMs: frameCamMs, routeMs: frameRouteMs, layoutMs: frameLayoutMs, isGc: isGcSeen },
+                ...slowFrames.slice(0, SLOW_FRAME_COUNT - 1)
+              ]
+            }
+            if (gapMs < 1000) averageGapMs += (gapMs - averageGapMs) * 0.05
+            lastFrameAt = now
+            frameOursMs = 0
+            frameMapMs = 0
+            frameTiles = 0
+            frameDomChanges = 0
+            frameTextMs = 0
+            frameStopsMs = 0
+            frameCamMs = 0
+            frameRouteMs = 0
+            if (isGcSeen) gcCount++
+            isGcSeen = false
+            gcProbe.register({}, 0)
+            frameLayoutMs = 0
+            if (isLayoutPending) {
+              isLayoutPending = false
+              const layoutStartedAt = performance.now()
+              void document.documentElement.offsetHeight
+              frameLayoutMs = performance.now() - layoutStartedAt
+            }
+          }
           doRender(now, false)
           frame = requestAnimationFrame(draw)
         })

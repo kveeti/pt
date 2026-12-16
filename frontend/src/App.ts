@@ -2,7 +2,7 @@ import { Command, Mount, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Schema } from "effect"
 import { AppRoute } from "./routes.ts"
-import { DebugPanel } from "./DebugPanel.ts"
+import { Debug, DebugMenu } from "./DebugPanel.ts"
 import { Alert, AlertList, WarningIcon, Area, AreaSheet, isInSamePlace, nextStopIndex, Sheet, SelectionPanel, StopPanel, TripPanel } from "./SelectionPanel.ts"
 import { DebugStats, Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
 
@@ -28,6 +28,7 @@ const AppMessage = UiSchema.TaggedEnum({
   ClickedFollow: {},
   StoppedFollowing: {},
   ChangedArea: { area: Area },
+  ChangedSheet: { isFolded: Schema.Boolean },
   ChangedStopPanel: { panel: StopPanel },
   ChangedTripPanel: { panel: TripPanel },
   ChangedAlerts: { alerts: Schema.Array(Alert) },
@@ -36,8 +37,15 @@ const AppMessage = UiSchema.TaggedEnum({
   ClickedFilters: {},
   ClickedLocate: {},
   ClickedDebug: {},
+  ClickedDebugStatus: {},
+  ClickedDebugMenu: { menu: DebugMenu },
   ClickedDebugTiles: {},
+  ClickedDebugStats: {},
   ClickedDebugReset: {},
+  ClickedDebugReconnect: {},
+  ClickedDebugUnreadAlerts: {},
+  ClickedDebugReload: {},
+  ClickedDebugClearCache: {},
   ClickedDebugJump: { place: Schema.String }
 })
 
@@ -78,6 +86,17 @@ const storedReadAlertIds = (): Array<string> => {
 const SaveReadAlerts = Command.make("SaveReadAlerts", { args: { ids: Schema.Array(Schema.String) } }, ({ ids }) =>
   Effect.try(() => localStorage.setItem(READ_ALERTS_KEY, JSON.stringify(ids))).pipe(Effect.ignore))
 
+const ReloadPage = Command.make("ReloadPage", { args: {} }, () => Effect.sync(() => location.reload()))
+
+const ClearCacheAndReload = Command.make("ClearCacheAndReload", { args: {} }, () =>
+  Effect.promise(async () => {
+    const registrations = await navigator.serviceWorker?.getRegistrations() ?? []
+    await Promise.all(registrations.map((registration) => registration.unregister()))
+    const keys = await caches.keys()
+    await Promise.all(keys.map((key) => caches.delete(key)))
+    location.reload()
+  }))
+
 const withRead = (readIds: ReadonlyArray<string>, alerts: ReadonlyArray<Alert>) => {
   const unread = alerts.map((alert) => alert.id).filter((id) => !readIds.includes(id))
   return unread.length === 0 ? readIds : [...readIds, ...unread].slice(-MAX_READ_ALERTS)
@@ -107,9 +126,14 @@ export const App = Html.component({
     isAlertsOpen: Schema.Boolean,
     readAlertIds: Schema.Array(Schema.String),
     locateCount: Schema.Number,
+    isSheetFolded: Schema.Boolean,
     isDebugOpen: Schema.Boolean,
+    isShowingDebugStatus: Schema.Boolean,
+    debugMenu: Schema.NullOr(DebugMenu),
     isShowingDebugTiles: Schema.Boolean,
+    isShowingDebugStats: Schema.Boolean,
     debugResetCount: Schema.Number,
+    debugReconnectCount: Schema.Number,
     debugJump: Schema.NullOr(Schema.Struct({ place: Schema.String, count: Schema.Number })),
     debug: Schema.NullOr(DebugStats)
   }),
@@ -133,9 +157,14 @@ export const App = Html.component({
     isAlertsOpen: false,
     readAlertIds: storedReadAlertIds(),
     locateCount: 0,
-    isDebugOpen: false,
+    isSheetFolded: true,
+    isDebugOpen: import.meta.env.DEV,
+    isShowingDebugStatus: false,
+    debugMenu: null,
     isShowingDebugTiles: false,
+    isShowingDebugStats: false,
     debugResetCount: 0,
+    debugReconnectCount: 0,
     debugJump: null,
     debug: null
   }),
@@ -160,8 +189,15 @@ export const App = Html.component({
         isFollowing: false
       })
     },
-    TappedMap: ($, { route }) =>
-      $.evolve({
+    TappedMap: ($, { route }) => {
+      const isAlreadyClear = AppRoute.print(route) === AppRoute.print($.model.route) &&
+        !$.model.isFiltersOpen &&
+        !$.model.isAlertsOpen &&
+        !$.model.isFollowing
+      if (isAlreadyClear) {
+        return $.model
+      }
+      return $.evolve({
         route,
         sheetKey: nextSheetKey($.model, route),
         isFocusing: true,
@@ -170,7 +206,8 @@ export const App = Html.component({
         isFiltersOpen: false,
         isAlertsOpen: false
       })
-        .run(Router.push(AppRoute, route).pipe(Command.asNoop)),
+        .run(Router.push(AppRoute, route).pipe(Command.asNoop))
+    },
     ChangedVehicle: ($, { vehicle }) => $.evolve({ vehicle }),
     Focused: ($) => $.evolve({ isFocusing: false, focusContextId: null }),
     ChangedBearing: ($, { bearing }) => $.evolve({ mapBearing: bearing }),
@@ -178,6 +215,7 @@ export const App = Html.component({
     ClickedFollow: ($) => $.evolve({ isFollowing: (following) => !following, isFocusing: false }),
     StoppedFollowing: ($) => $.evolve({ isFollowing: false }),
     ChangedArea: ($, { area }) => $.evolve({ area }),
+    ChangedSheet: ($, { isFolded }) => $.evolve({ isSheetFolded: isFolded }),
     ChangedStopPanel: ($, { panel }) => $.evolve({ stopPanel: panel }),
     ChangedTripPanel: ($, { panel }) => $.evolve({ tripPanel: panel }),
     ChangedAlerts: ($, { alerts }) => {
@@ -195,10 +233,20 @@ export const App = Html.component({
     ChangedDebug: ($, { debug }) => $.evolve({ debug }),
     ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen, isAlertsOpen: false }),
     ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1, isFollowing: false }),
-    ClickedDebug: ($) => $.evolve({ isDebugOpen: (isOpen) => !isOpen }),
+    ClickedDebug: ($) => $.evolve({ isDebugOpen: (isOpen) => !isOpen, debugMenu: null }),
+    ClickedDebugStatus: ($) => $.evolve({ isShowingDebugStatus: (isShowing) => !isShowing }),
+    ClickedDebugMenu: ($, { menu }) => $.evolve({ debugMenu: (open) => open === menu ? null : menu }),
+    ClickedDebugStats: ($) => $.evolve({ isShowingDebugStats: (isShowing) => !isShowing }),
     ClickedDebugTiles: ($) => $.evolve({ isShowingDebugTiles: (isShowing) => !isShowing }),
-    ClickedDebugReset: ($) => $.evolve({ debugResetCount: (count) => count + 1 }),
-    ClickedDebugJump: ($, { place }) => $.evolve({ debugJump: (jump) => ({ place, count: (jump?.count ?? 0) + 1 }) })
+    ClickedDebugReset: ($) => $.evolve({ debugResetCount: (count) => count + 1, debugMenu: null }),
+    ClickedDebugReconnect: ($) => $.evolve({ debugReconnectCount: (count) => count + 1, debugMenu: null }),
+    ClickedDebugUnreadAlerts: ($) => $.evolve({ readAlertIds: [], debugMenu: null }).run(SaveReadAlerts.make({ ids: [] }).pipe(Command.asNoop)),
+    ClickedDebugReload: ($) => $.run(ReloadPage.make({}).pipe(Command.asNoop)),
+    ClickedDebugClearCache: ($) => $.run(ClearCacheAndReload.make({}).pipe(Command.asNoop)),
+    ClickedDebugJump: ($, { place }) => $.evolve({
+      debugJump: (jump) => ({ place, count: (jump?.count ?? 0) + 1 }),
+      debugMenu: null
+    })
   },
   subscriptions: ({ model }) => [
     Router.subscription(AppRoute, model.route, (route, location) => AppMessage.ChangedRoute({ route, isHistory: location.action === "pop" }))
@@ -231,10 +279,12 @@ export const App = Html.component({
           routeLine: isRouteOverview && trip?.value ? { route: trip.value.route, mode: trip.value.mode } : null,
           routeStopIds: stopIds.slice(passedCount),
           passedStopIds: stopIds.slice(0, passedCount),
+          isSheetFolded: model.isSheetFolded,
           locateCount: model.locateCount,
           isDebugOpen: model.isDebugOpen,
           isShowingDebugTiles: model.isShowingDebugTiles,
           debugResetCount: model.debugResetCount,
+          debugReconnectCount: model.debugReconnectCount,
           debugJump: model.debugJump,
           panel
         }).pipe(
@@ -268,14 +318,24 @@ export const App = Html.component({
           })
         )
       ),
-      DebugPanel(h, {
+      Debug(h, {
         isOpen: model.isDebugOpen,
+        isShowingStatus: model.isShowingDebugStatus,
+        menu: model.debugMenu,
         isShowingTiles: model.isShowingDebugTiles,
+        isShowingStats: model.isShowingDebugStats,
         resetCount: model.debugResetCount,
         stats: model.debug,
         onToggle: AppMessage.ClickedDebug(),
+        onToggleStatus: AppMessage.ClickedDebugStatus(),
+        onToggleMenu: (menu: DebugMenu) => AppMessage.ClickedDebugMenu({ menu }),
         onToggleTiles: AppMessage.ClickedDebugTiles(),
+        onToggleStats: AppMessage.ClickedDebugStats(),
         onReset: AppMessage.ClickedDebugReset(),
+        onReconnect: AppMessage.ClickedDebugReconnect(),
+        onUnreadAlerts: AppMessage.ClickedDebugUnreadAlerts(),
+        onReload: AppMessage.ClickedDebugReload(),
+        onClearCache: AppMessage.ClickedDebugClearCache(),
         onJump: (place: string) => AppMessage.ClickedDebugJump({ place })
       }),
       h.button
@@ -367,7 +427,11 @@ export const App = Html.component({
       ),
       h.div
         .class("sheet")
-        .onMount(Sheet({ key: model.sheetKey, isOpening: route._tag !== "Home" }))
+        .onMount(
+          Sheet({ key: model.sheetKey, isOpening: route._tag !== "Home" }).pipe(
+            Mount.map((isFolded) => AppMessage.ChangedSheet({ isFolded }))
+          )
+        )
         .children(
           h.i.class("sheet-fold"),
           h.i.class("sheet-half"),

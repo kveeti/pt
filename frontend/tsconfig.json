@@ -5,7 +5,7 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["vite-plugin-pwa/vanillajs"],
+    "types": ["vite-plugin-pwa/vanillajs", "vite/client"],
     "strict": true,
     "exactOptionalPropertyTypes": true,
     "noUnusedLocals": true,

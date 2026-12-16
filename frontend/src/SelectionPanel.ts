@@ -1,6 +1,6 @@
 import { Component, Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
-import { Effect, Schema, Stream } from "effect"
+import { Effect, Queue, Schema, Stream } from "effect"
 import { AppRoute } from "./routes.ts"
 import type { SelectedVehicle } from "./VehicleMap.ts"
 
@@ -274,16 +274,19 @@ const ActiveChipInView = Mount.make(
     })
 )
 
-export const Sheet = Mount.make(
+export const Sheet = Mount.makeStream(
   "Sheet",
   { args: { key: Schema.String, isOpening: Schema.Boolean } },
   (sheet: HTMLElement, _args, changes) =>
-    Effect.gen(function*() {
+    Stream.callback<boolean>(Effect.fnUntraced(function*(queue) {
+      let measuredDetents: { half: number; full: number } | null = null
       const detents = () => {
+        if (measuredDetents !== null) return measuredDetents
         const card = sheet.querySelector<HTMLElement>(".sheet-card")
         const half = sheet.querySelector<HTMLElement>(".sheet-half")
         if (card === null || half === null) return null
-        return { half: half.offsetTop, full: card.offsetTop - parseFloat(getComputedStyle(card).scrollMarginTop) }
+        measuredDetents = { half: half.offsetTop, full: card.offsetTop - parseFloat(getComputedStyle(card).scrollMarginTop) }
+        return measuredDetents
       }
       let frame = 0
       const stop = () => {
@@ -306,9 +309,22 @@ export const Sheet = Mount.make(
         frame = requestAnimationFrame(step)
       }
 
+      let isFolded: boolean | null = null
+      const reportFolded = (isFoldedNow: boolean) => {
+        if (isFoldedNow === isFolded) return
+        isFolded = isFoldedNow
+        Queue.offerUnsafe(queue, isFolded)
+      }
+      let isFull = false
       const markFull = () => {
         const points = detents()
-        sheet.toggleAttribute("data-full", points !== null && sheet.scrollTop >= points.full - 1)
+        const scrollTop = sheet.scrollTop
+        const isFullNow = points !== null && scrollTop >= points.full - 1
+        if (isFullNow !== isFull) {
+          isFull = isFullNow
+          sheet.toggleAttribute("data-full", isFull)
+        }
+        if (sheet.style.scrollSnapType === "") reportFolded(points === null || scrollTop < points.half / 2)
       }
 
       yield* Effect.acquireRelease(
@@ -355,8 +371,10 @@ export const Sheet = Mount.make(
         const isRestingAtHalf = sheet.style.scrollSnapType === "" && Math.abs(sheet.scrollTop - half.offsetTop) < 2
         if (isRestingAtHalf) glide(() => half.offsetTop)
         half.style.top = nextTop
+        measuredDetents = null
       }
       const recut = () => {
+        measuredDetents = null
         isCutFitted = false
         cutMidRow()
       }
@@ -386,6 +404,7 @@ export const Sheet = Mount.make(
           const points = detents()
           if (points === null) return
           const top = isOpening ? points.half : 0
+          reportFolded(!isOpening)
           const isMoving = Math.abs(top - sheet.scrollTop) > 2
           if (isFirst) sheet.scrollTop = top
           else if (isMoving) glide(isOpening ? () => detents()?.half ?? top : top)
@@ -398,8 +417,7 @@ export const Sheet = Mount.make(
           }
           isFirst = false
         }))
-      return Component.noop
-    })
+    }))
 )
 
 export const SelectionPanel = <M>(
