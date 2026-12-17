@@ -447,7 +447,7 @@ impl Network {
             }
         }
         for (i, &(sin_sum, cos_sum, count)) in heading_sums.iter().enumerate() {
-            if count > 0 {
+            if count > 0 && network.timetable.stops[i].mode != Mode::Train {
                 let resultant = sin_sum.hypot(cos_sum) / count as f64;
                 if resultant >= 0.7 {
                     let deg = sin_sum.atan2(cos_sum).to_degrees().rem_euclid(360.0).round() as u16;
@@ -694,8 +694,7 @@ impl Network {
                 .max_by_key(|mode| mode.priority())
                 .unwrap_or(Mode::Bus);
             let hub_threshold = if parent.is_some() { 6 } else { 8 };
-            let is_hub_candidate =
-                members.len() >= hub_threshold || (raw_mode == Mode::Train && members.len() >= 4);
+            let is_hub_candidate = members.len() >= hub_threshold || raw_mode == Mode::Train;
             let core_members: Vec<usize> = if is_hub_candidate {
                 let has_real_track = members
                     .iter()
@@ -722,8 +721,7 @@ impl Network {
                 .map(|&member| stops[member].mode)
                 .max_by_key(|mode| mode.priority())
                 .unwrap_or(Mode::Bus);
-            let is_hub = core_members.len() >= hub_threshold
-                || (core_mode == Mode::Train && core_members.len() >= 4);
+            let is_hub = core_members.len() >= hub_threshold || core_mode == Mode::Train;
             let count = core_members.len() as f64;
             let lon = core_members.iter().map(|&member| stops[member].lon).sum::<f64>() / count;
             let lat = core_members.iter().map(|&member| stops[member].lat).sum::<f64>() / count;
@@ -740,7 +738,7 @@ impl Network {
                     hub_modes.clear();
                 }
             }
-            let is_place = parent.is_some() || members.len() > 1;
+            let is_place = parent.is_some() || members.len() > 1 || is_hub;
             let place_id = match &parent {
                 Some(parent) => format!("place:{parent}"),
                 None if is_place => format!("place:{}", stops[members[0]].id),

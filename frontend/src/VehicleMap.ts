@@ -3055,9 +3055,12 @@ export const ShowVehicles = Mount.makeStream(
           const isHub = hubStops.has(id)
           const isSelectedStop = id === filters.selectedId || tracked.place === filters.selectedId
           const isSpecial = routeStops.has(id) || passedStops.has(id) || isSelectedStop
+          const isTrain = tracked.stop.mode === "train"
+          const isTrainTrack = isTrain && !isHub && hubStops.has(tracked.place)
+          const isHubWanted = isShowingAllStops || id === filters.selectedId
           const isShown = isHub
-            ? isHubCollapsed(id, zoom, isShowingAllStops)
-            : isSpecial || (isShowingAllStops && (tracked.stop.isDetached === true || !isHubCollapsed(tracked.place, zoom, isShowingAllStops)))
+            ? isHubWanted && (isTrain || isHubCollapsed(id, zoom, isShowingAllStops))
+            : isSpecial || (isShowingAllStops && !isTrainTrack && (tracked.stop.isDetached === true || !isHubCollapsed(tracked.place, zoom, isShowingAllStops)))
           if (!isShown) return
           const isDetailed = isShowingStopCodes || isSelectedStop
           const text = isDetailed ? tracked.platform : ""
