@@ -1207,7 +1207,8 @@ export const ShowVehicles = Mount.makeStream(
       let pinchSamples: Array<{ readonly time: number; readonly delta: number }> = []
       let lastPinchAt = 0
       let pinchVelocity: number | null = null
-      const isGestureActive = () => map.isMoving() || isWheelPanning || pinchTarget !== null
+      let isTouchingMap = false
+      const isGestureActive = () => map.isMoving() || isWheelPanning || pinchTarget !== null || isTouchingMap
       const stopPinch = () => {
         const wasPinching = pinchTarget !== null
         cancelAnimationFrame(pinchFrame)
@@ -1317,12 +1318,14 @@ export const ShowVehicles = Mount.makeStream(
       let mapWidth = node.clientWidth || 1
       let mapHeight = node.clientHeight || 1
       let padBottom = 0
+      let isPaddingEased = false
       let isCameraStale = true
       const fitPadding = () => {
         mapWidth = node.clientWidth || 1
         mapHeight = node.clientHeight || 1
         const isWide = mapWidth >= WIDE_MIN_WIDTH
         padBottom = isWide ? 0 : filters.isSheetFolded ? FOLDED_SHEET_PADDING : mapHeight * SHEET_HEIGHT_RATIO
+        isPaddingEased = false
         isCameraStale = true
       }
       const cam = {
@@ -1364,6 +1367,15 @@ export const ShowVehicles = Mount.makeStream(
       }
       map.on("move", () => {
         isCameraStale = true
+      })
+      map.on("touchstart", () => {
+        isTouchingMap = true
+      })
+      map.on("touchend", (event) => {
+        isTouchingMap = event.originalEvent.touches.length > 0
+      })
+      map.on("touchcancel", (event) => {
+        isTouchingMap = event.originalEvent.touches.length > 0
       })
       const renderer = yield* Effect.acquireRelease(
         Effect.sync(() => new MapRenderer(map.getCanvasContainer())),
@@ -4038,16 +4050,13 @@ export const ShowVehicles = Mount.makeStream(
           updateCamera()
           const shownPadBottom = view.padBottom
           if (shownPadBottom !== padBottom && !isGestureActive()) {
-            const isPaddingClose = Math.abs(padBottom - shownPadBottom) < 0.5 || reducedMotion.matches
-            const paddingAlpha = 1 - Math.exp(-Math.max(frameSeconds, 1 / 120) / 0.12)
-            map.jumpTo({
-              padding: {
-                top: 0,
-                right: 0,
-                bottom: isPaddingClose ? padBottom : shownPadBottom + (padBottom - shownPadBottom) * paddingAlpha,
-                left: 0
-              }
-            })
+            const padding = { top: 0, right: 0, bottom: padBottom, left: 0 }
+            if (isPaddingEased) {
+              map.jumpTo({ center: map.unproject([mapWidth / 2, (mapHeight - padBottom) / 2]), padding })
+            } else {
+              isPaddingEased = true
+              map.easeTo({ padding, duration: 400, easing: (t) => 1 - (1 - t) ** 3 })
+            }
           }
 
           if (filters.isFollowing && filters.selectedId !== null && !isGestureActive()) {
