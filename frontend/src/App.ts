@@ -1,4 +1,5 @@
 import { Command, Mount, Router, UiSchema } from "@effect/ui"
+import { Popover } from "@effect/ui-kit"
 import { Html } from "@effect/ui/html"
 import { Effect, Schema } from "effect"
 import { AppRoute } from "./routes.ts"
@@ -32,7 +33,8 @@ const AppMessage = UiSchema.TaggedEnum({
   ChangedStopPanel: { panel: StopPanel },
   ChangedTripPanel: { panel: TripPanel },
   ChangedAlerts: { alerts: Schema.Array(Alert) },
-  ClickedAlerts: {},
+  RequestedOpenAlerts: {},
+  RequestedCloseAlerts: {},
   ChangedDebug: { debug: DebugStats },
   ClickedFilters: {},
   ClickedLocate: {},
@@ -224,12 +226,12 @@ export const App = Html.component({
       const step = $.evolve({ alerts, isAlertsOpen, readAlertIds })
       return readAlertIds === $.model.readAlertIds ? step : step.run(SaveReadAlerts.make({ ids: readAlertIds }).pipe(Command.asNoop))
     },
-    ClickedAlerts: ($) => {
-      const isAlertsOpen = !$.model.isAlertsOpen
-      const readAlertIds = isAlertsOpen ? withRead($.model.readAlertIds, $.model.alerts) : $.model.readAlertIds
-      const step = $.evolve({ isAlertsOpen, readAlertIds, isFiltersOpen: false })
+    RequestedOpenAlerts: ($) => {
+      const readAlertIds = withRead($.model.readAlertIds, $.model.alerts)
+      const step = $.evolve({ isAlertsOpen: true, readAlertIds, isFiltersOpen: false })
       return readAlertIds === $.model.readAlertIds ? step : step.run(SaveReadAlerts.make({ ids: readAlertIds }).pipe(Command.asNoop))
     },
+    RequestedCloseAlerts: ($) => $.evolve({ isAlertsOpen: false }),
     ChangedDebug: ($, { debug }) => $.evolve({ debug }),
     ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen, isAlertsOpen: false }),
     ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1, isFollowing: false }),
@@ -371,21 +373,29 @@ export const App = Html.component({
             })
             .children(h.polygon.attr("points", "3 11 22 2 13 21 11 13 3 11"))
         ),
-      model.alerts.length > 0 && h.div.class("alerts").children(
-        model.isAlertsOpen && h.div.class("alerts-popover").children(AlertList(h, model.alerts)),
-        h.button
-          .class(model.isFiltersOpen ? "alerts-toggle is-hidden" : "alerts-toggle")
-          .attrs({
-            type: "button",
-            "aria-label": "Alerts",
-            "aria-expanded": model.isAlertsOpen ? "true" : "false"
-          })
-          .on("click", AppMessage.ClickedAlerts())
-          .children(
-            WarningIcon(h),
-            unreadAlertCount > 0 && h.span.class("alerts-count").children(String(unreadAlertCount))
+      model.alerts.length > 0 && Popover(h, {
+        props: { open: model.isAlertsOpen, side: "top", align: "end", sideOffset: 8, collisionPadding: 12 },
+        onEmit: {
+          RequestedOpen: () => AppMessage.RequestedOpenAlerts(),
+          RequestedClose: () => AppMessage.RequestedCloseAlerts(),
+          Settled: () => undefined
+        },
+        view: (popover) =>
+          h.div.class("alerts").children(
+            popover.trigger({ element: h.button })
+              .class(model.isFiltersOpen ? "alerts-toggle is-hidden" : "alerts-toggle")
+              .attr("aria-label", "Alerts")
+              .children(
+                WarningIcon(h),
+                unreadAlertCount > 0 && h.span.class("alerts-count").children(String(unreadAlertCount))
+              ),
+            popover.portal(h.div)?.children(
+              popover.positioner(h.div).children(
+                popover.popup(h.div).class("alerts-popover").children(AlertList(h, model.alerts))
+              )
+            )
           )
-      ),
+      }),
       h.div.class("filters").children(
         h.div.class(model.isFiltersOpen ? "filters-sheet is-open" : "filters-sheet").children(
           h.div.class("filter-group").children(

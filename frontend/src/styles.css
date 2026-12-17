@@ -157,9 +157,6 @@ main {
 }
 
 .alerts-popover {
-  position: absolute;
-  right: 0;
-  bottom: 56px;
   width: min(360px, calc(100vw - 24px));
   max-height: 50vh;
   overflow-y: auto;
@@ -168,6 +165,25 @@ main {
   border-radius: 20px;
   background: var(--glass);
   backdrop-filter: blur(14px) saturate(1.6);
+  transform-origin: var(--transform-origin);
+  transition: opacity 200ms var(--ease-out), scale 200ms var(--ease-out);
+}
+
+.alerts-popover[data-starting-style],
+.alerts-popover[data-ending-style] {
+  opacity: 0;
+  scale: 0.95;
+}
+
+.alerts-popover[data-ending-style] {
+  transition-duration: 150ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .alerts-popover[data-starting-style],
+  .alerts-popover[data-ending-style] {
+    scale: 1;
+  }
 }
 
 .alert-list {
@@ -950,11 +966,6 @@ a.route-badge {
     right: auto;
     left: calc(max(12px, env(safe-area-inset-left)) + 56px);
     bottom: calc(var(--sheet-folded) + 12px);
-  }
-
-  .alerts-popover {
-    right: auto;
-    left: -56px;
   }
 
   .locate {
