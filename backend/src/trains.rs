@@ -290,7 +290,7 @@ fn match_rows(
     (events, predictions, tracks)
 }
 
-fn station_code(stop_id: &str) -> &str {
+pub fn station_code(stop_id: &str) -> &str {
     stop_id
         .strip_prefix("digitraffic:")
         .unwrap_or(stop_id)
@@ -299,7 +299,7 @@ fn station_code(stop_id: &str) -> &str {
         .unwrap_or("")
 }
 
-fn parse_time(text: &str) -> Option<i64> {
+pub fn parse_time(text: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(text)
         .ok()
         .map(|time| time.timestamp())

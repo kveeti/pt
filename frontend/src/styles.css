@@ -848,6 +848,17 @@ a.route-badge {
   white-space: nowrap;
 }
 
+.row-alert {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: #e8590c;
+}
+
+.row-alert svg {
+  width: 14px;
+  height: 14px;
+}
+
 .platform-badge {
   display: inline-flex;
   flex-shrink: 0;

@@ -257,6 +257,7 @@ async fn main() -> anyhow::Result<()> {
         _ => eprintln!("waltti: WALTTI_ID or WALTTI_SECRET missing, skipping Waltti feeds"),
     }
     tokio::spawn(trains::load_snapshot(client.clone(), inputs.clone()));
+    tokio::spawn(alerts::poll_train_notices(client.clone(), inputs.clone()));
     tokio::spawn(feeds::follow(
         "digitraffic-trains",
         trains::MQTT_HOST,

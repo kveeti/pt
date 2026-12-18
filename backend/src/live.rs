@@ -1299,7 +1299,12 @@ fn render_panel(
         }
         WantedPanel::Stop { id, key } => {
             let value = timetable.stop_panel(id, &snapshot.live_trips, now).map(|mut value| {
-                value.alerts = snapshot.alerts.matching(None, &timetable.panel_stops(id));
+                value.alerts = snapshot.alerts.matching(None, None, &timetable.panel_stops(id));
+                for departure in &mut value.departures {
+                    departure.has_alert = timetable
+                        .trip_index(&departure.trip)
+                        .is_some_and(|trip| snapshot.alerts.has_trip_alert(trip));
+                }
                 value
             });
             PanelContent::Stop {
@@ -1336,7 +1341,7 @@ fn trip_panel(snapshot: &PanelSnapshot, trip: TripIndex, now: i64) -> TripPayloa
         .collect();
     payload.alerts = snapshot
         .alerts
-        .matching(Some(timetable.trip_route_id(trip)), &stops);
+        .matching(Some(trip), Some(timetable.trip_route_id(trip)), &stops);
     payload
 }
 

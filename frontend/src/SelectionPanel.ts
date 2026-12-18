@@ -20,7 +20,8 @@ export const Departure = Schema.Struct({
   liveTime: Schema.NullOr(Schema.Number),
   vehicle: Schema.NullOr(Schema.String),
   isPassed: Schema.Boolean,
-  isCanceled: Schema.Boolean
+  isCanceled: Schema.Boolean,
+  hasAlert: Schema.Boolean
 })
 
 export const Alert = Schema.Struct({
@@ -478,10 +479,11 @@ export const SelectionPanel = <M>(
       return h.li.class(rowClass(departure.isCanceled, departure.isPassed, index === nextIndex)).children(
         h.span.class(`route-badge mode-${departure.mode}`).children(departure.route),
         h.a
-          .class(hasStopTag ? "panel-row-name panel-stop-row" : "panel-row-name")
+          .class(hasStopTag || departure.hasAlert ? "panel-row-name panel-stop-row" : "panel-row-name")
           .attrs({ href: AppRoute.Trip.href({ params: { id: departure.trip } }) })
           .children(
             h.span.class("panel-stop-name").children(departure.headsign),
+            departure.hasAlert && h.span.class("row-alert").children(WarningIcon(h)),
             isPlaceView && platformBadge(h, departure.platform),
             fallbackLabel !== null && h.span.class("panel-stop-code").children(fallbackLabel),
             isPlaceView && headingArrow(h, rowHeading, mapBearing)

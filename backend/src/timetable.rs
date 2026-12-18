@@ -192,6 +192,7 @@ pub struct PanelDeparture {
     pub vehicle: Option<String>,
     pub is_passed: bool,
     pub is_canceled: bool,
+    pub has_alert: bool,
 }
 
 #[derive(Serialize)]
@@ -985,6 +986,7 @@ impl Timetable {
                     vehicle: live.and_then(|l| l.vehicle.clone()),
                     is_passed: false,
                     is_canceled,
+                    has_alert: false,
                 });
             }
             upcoming.sort_by_key(|d| d.live_time.unwrap_or(d.time));
@@ -1105,6 +1107,7 @@ impl Timetable {
                     vehicle: live.and_then(|l| l.vehicle.clone()),
                     is_passed,
                     is_canceled,
+                    has_alert: false,
                 });
                 if !is_passed && late_start + idx >= upcoming_start {
                     upcoming_after_start += 1;
