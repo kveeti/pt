@@ -1022,6 +1022,15 @@ a.route-badge {
     overflow-y: auto;
   }
 
+  .sheet-card:has(.panel.area) {
+    height: auto;
+    min-height: calc(100cqh - var(--sheet-line));
+  }
+
+  .sheet .panel.area .panel-list {
+    overflow: visible;
+  }
+
   .panel-anchor {
     scroll-margin-top: 50px;
   }
