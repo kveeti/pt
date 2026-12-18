@@ -1,6 +1,6 @@
 import { Mount } from "@effect/ui"
 import { Effect, Queue, Schedule, Schema, Stream } from "effect"
-import maplibregl, { type ExpressionSpecification, type GeoJSONSource } from "maplibre-gl"
+import maplibregl, { type ExpressionSpecification, type GeoJSONSource, type VectorTileSource } from "maplibre-gl"
 import {
   createArrowBatch,
   createRectBatch,
@@ -463,6 +463,14 @@ const DARK_STOP_COLORS: StopColors = {
 const darkScheme = matchMedia("(prefers-color-scheme: dark)")
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)")
 const MAP_STYLE = new URLSearchParams(location.search).get("style") ?? "positron"
+const TILE_LIST_URL = "https://tiles.openfreemap.org/planet"
+type TileList = {
+  readonly tiles: Array<string>
+  readonly minzoom: number
+  readonly maxzoom: number
+  readonly bounds: [number, number, number, number]
+  readonly attribution: string
+}
 const DARK_ROAD = "rgb(92, 94, 102)"
 const DARK_CASING = "rgb(30, 31, 35)"
 const DARK_MOTORWAY = "rgb(156, 126, 70)"
@@ -1090,11 +1098,20 @@ export const ShowVehicles = Mount.makeStream(
       const styleUrl = `https://tiles.openfreemap.org/styles/${MAP_STYLE}`
       let initialLightColors: Record<string, Record<string, unknown>> | null = null
       let initialStyle: string | maplibregl.StyleSpecification = styleUrl
-      const fetched = yield* Effect.tryPromise(() =>
-        fetch(styleUrl).then((r) => (r.ok ? (r.json() as Promise<maplibregl.StyleSpecification>) : Promise.reject()))
-      ).pipe(Effect.option)
+      const [fetched, savedTileList] = yield* Effect.all([
+        Effect.tryPromise(() =>
+          fetch(styleUrl).then((r) => (r.ok ? (r.json() as Promise<maplibregl.StyleSpecification>) : Promise.reject()))
+        ).pipe(Effect.option),
+        Effect.tryPromise(() =>
+          caches.match(TILE_LIST_URL).then((r) => (r ? (r.json() as Promise<TileList>) : Promise.reject()))
+        ).pipe(Effect.option)
+      ], { concurrency: "unbounded" })
       if (fetched._tag === "Some" && Array.isArray(fetched.value.layers)) {
         const spec = fetched.value
+        if (savedTileList._tag === "Some" && spec.sources.openmaptiles?.type === "vector") {
+          const { tiles, minzoom, maxzoom, bounds, attribution } = savedTileList.value
+          spec.sources.openmaptiles = { type: "vector", tiles, minzoom, maxzoom, bounds, attribution }
+        }
         const isPositron = MAP_STYLE === "positron"
         const zoomRanges: Record<string, readonly [number, number]> = {
           building: [13, 24],
@@ -1173,6 +1190,14 @@ export const ShowVehicles = Mount.makeStream(
         map.once("load", () => resume(Effect.void))
       })
       node.querySelector(".maplibregl-ctrl-attrib")?.classList.remove("maplibregl-compact-show")
+      yield* Effect.tryPromise(async () => {
+        const response = await fetch(TILE_LIST_URL)
+        if (!response.ok) return
+        await (await caches.open("map-tile-list")).put(TILE_LIST_URL, response.clone())
+        const { tiles } = (await response.json()) as TileList
+        const source = map.getSource<VectorTileSource>("openmaptiles")
+        if (source !== undefined && source.tiles[0] !== tiles[0]) source.setTiles(tiles)
+      }).pipe(Effect.ignore, Effect.forkScoped)
 
       const lightMapColors = initialLightColors ?? Object.fromEntries(
         Object.entries(MAP_STYLE === "positron" ? DARK_MAP_COLORS : {})

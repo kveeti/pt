@@ -23,7 +23,25 @@ export default defineConfig({
         clientsClaim: true,
         maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         globPatterns: ["**/*.{js,html,css,ico,png,svg,woff,woff2}"],
-        navigateFallbackDenylist: [/^\/api\//]
+        navigateFallbackDenylist: [/^\/api\//],
+        runtimeCaching: [
+          {
+            urlPattern: /^https:\/\/tiles\.openfreemap\.org\/planet\/.+\.pbf$/,
+            handler: "CacheFirst",
+            options: {
+              cacheName: "map-tiles",
+              expiration: { maxEntries: 2000, purgeOnQuotaError: true }
+            }
+          },
+          {
+            urlPattern: /^https:\/\/tiles\.openfreemap\.org\/(styles|fonts|sprites|natural_earth)\//,
+            handler: "StaleWhileRevalidate",
+            options: {
+              cacheName: "map-assets",
+              expiration: { maxEntries: 500, purgeOnQuotaError: true }
+            }
+          }
+        ]
       }
     })
   ],
