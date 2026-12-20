@@ -14,9 +14,16 @@ export default defineConfig({
         short_name: "Transit",
         display: "standalone",
         start_url: "/",
-        background_color: "#ffffff",
-        theme_color: "#ffffff",
-        icons: []
+        background_color: "#f2f3f0",
+        theme_color: "#f2f3f0",
+        icons: [
+          {
+            src: "/icon.svg",
+            sizes: "any",
+            type: "image/svg+xml",
+            purpose: "any maskable"
+          }
+        ]
       },
       workbox: {
         skipWaiting: true,
@@ -30,7 +37,7 @@ export default defineConfig({
             handler: "CacheFirst",
             options: {
               cacheName: "map-tiles",
-              expiration: { maxEntries: 2000, purgeOnQuotaError: true }
+              expiration: { maxEntries: 2000, maxAgeSeconds: 14 * 24 * 60 * 60, purgeOnQuotaError: true }
             }
           },
           {
@@ -48,6 +55,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": "http://127.0.0.1:8000"
-    }
-  }
+    },
+  },
+  clearScreen: false
 })

@@ -6,6 +6,7 @@ import type { SelectedVehicle } from "./VehicleMap.ts"
 
 const SOON_MINUTES = 10
 const SHOWN_DELAY_SECONDS = 120
+const SHOWN_DWELL_SECONDS = 120
 const SHEET_GLIDE_MS = 250
 const BUMP_MS = 250
 
@@ -107,26 +108,57 @@ export const nextStopIndex = (trip: TripPanel) =>
   (trip.value?.stops ?? []).findIndex((stop) => !stop.isPassed && !stop.isSkipped)
 
 const clock = new Intl.DateTimeFormat("fi-FI", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Helsinki" })
+const MAX_FORMAT_CACHE = 2048
+const clockCache = new Map<number, string>()
+const formatClock = (epochSec: number): string => {
+  const cached = clockCache.get(epochSec)
+  if (cached !== undefined) return cached
+  const formatted = clock.format(epochSec * 1000)
+  if (clockCache.size >= MAX_FORMAT_CACHE) clockCache.clear()
+  clockCache.set(epochSec, formatted)
+  return formatted
+}
+
+const stopHrefCache = new Map<string, string>()
+const stopHref = (id: string): string => {
+  const cached = stopHrefCache.get(id)
+  if (cached !== undefined) return cached
+  const href = AppRoute.Stop.href({ params: { id } })
+  if (stopHrefCache.size >= MAX_FORMAT_CACHE) stopHrefCache.clear()
+  stopHrefCache.set(id, href)
+  return href
+}
+
+const tripHrefCache = new Map<string, string>()
+const tripHref = (id: string): string => {
+  const cached = tripHrefCache.get(id)
+  if (cached !== undefined) return cached
+  const href = AppRoute.Trip.href({ params: { id } })
+  if (tripHrefCache.size >= MAX_FORMAT_CACHE) tripHrefCache.clear()
+  tripHrefCache.set(id, href)
+  return href
+}
 
 const departureTime = (time: number, now: number) => {
-  const minutes = Math.round((time * 1000 - now) / 60_000)
+  const minutes = Math.floor((time * 1000 - now) / 60_000)
   if (minutes <= 0) return "now"
   if (minutes < SOON_MINUTES) return `${minutes} min`
-  return clock.format(time * 1000)
+  return formatClock(time)
 }
 
 const rowTimes = <M>(
   h: Html.H<M>,
   row: { readonly time: number; readonly liveTime: number | null },
   isCanceled: boolean,
-  format: (time: number) => string
+  format: (time: number) => string,
+  timeClass = "panel-row-time"
 ) => {
   const isLive = row.liveTime !== null && !isCanceled
   const shownTime = isLive ? row.liveTime! : row.time
   const isOffSchedule = isLive && Math.abs(shownTime - row.time) >= SHOWN_DELAY_SECONDS
   return [
-    isOffSchedule && h.span.class("panel-row-planned").children(clock.format(row.time * 1000)),
-    h.time.class(isLive ? "panel-row-time is-live" : "panel-row-time").children(format(shownTime))
+    isOffSchedule && h.span.class("panel-row-planned").children(formatClock(row.time)),
+    h.time.class(isLive ? `${timeClass} is-live` : timeClass).children(format(shownTime))
   ]
 }
 
@@ -144,6 +176,15 @@ const headingArrow = <M>(h: Html.H<M>, heading: number | null | undefined, mapBe
         .attrs({ viewBox: "0 0 12 12", fill: "currentColor" })
         .children(h.path.attr("d", "M6 1.2 10.2 9.8 6 7.8 1.8 9.8Z"))
     )
+}
+
+const safeHref = (url: string): string | null => {
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null
+  } catch {
+    return null
+  }
 }
 
 const siteOf = (url: string) => {
@@ -164,16 +205,17 @@ export const AlertList = <M>(h: Html.H<M>, alerts: ReadonlyArray<Alert>) =>
     ...alerts.map((alert) => {
       const icon = WarningIcon(h)
       const title = h.span.children(alert.title)
+      const href = alert.url !== undefined ? safeHref(alert.url) : null
       return h.li.key(alert.id).children(
-        alert.text === undefined && alert.url === undefined
+        alert.text === undefined && href === null
           ? h.div.class("alert-head").children(icon, title)
           : h.details.class("alert").children(
             h.summary.class("alert-head").onMount(SmoothClose({})).children(icon, title),
             h.div.class("alert-body").children(
               h.div.children(
                 alert.text !== undefined && h.p.children(alert.text),
-                alert.url !== undefined &&
-                  h.a.attrs({ href: alert.url, target: "_blank", rel: "noopener" }).children(siteOf(alert.url))
+                href !== null &&
+                  h.a.attrs({ href, target: "_blank", rel: "noopener noreferrer" }).children(siteOf(href))
               )
             )
           )
@@ -194,17 +236,39 @@ const SmoothClose = Mount.make(
   {},
   (summary: HTMLElement) =>
     Effect.gen(function*() {
-      const details = summary.parentElement as HTMLDetailsElement
-      const rows = summary.nextElementSibling as HTMLElement
-      const onClick = (event: MouseEvent) => {
-        if (!details.open) return
-        event.preventDefault()
-        details.toggleAttribute("data-closing")
-      }
-      const onTransitionEnd = (event: TransitionEvent) => {
-        if (event.target !== rows || !details.hasAttribute("data-closing")) return
+      const details = summary.parentElement as HTMLDetailsElement | null
+      const rows = summary.nextElementSibling as HTMLElement | null
+      if (details === null || rows === null) return Component.noop
+      const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)")
+      let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+      const finishClose = () => {
+        clearTimeout(fallbackTimer)
+        fallbackTimer = undefined
+        if (!details.hasAttribute("data-closing")) return
         details.open = false
         details.removeAttribute("data-closing")
+      }
+      const onClick = (event: MouseEvent) => {
+        if (!details.open) return
+        const duration = parseFloat(getComputedStyle(rows).transitionDuration) || 0
+        if (reducedMotion.matches || duration <= 0) {
+          clearTimeout(fallbackTimer)
+          details.removeAttribute("data-closing")
+          return
+        }
+        event.preventDefault()
+        if (details.hasAttribute("data-closing")) {
+          clearTimeout(fallbackTimer)
+          details.removeAttribute("data-closing")
+          return
+        }
+        details.setAttribute("data-closing", "")
+        clearTimeout(fallbackTimer)
+        fallbackTimer = setTimeout(finishClose, Math.round(duration * 1000) + 80)
+      }
+      const onTransitionEnd = (event: TransitionEvent) => {
+        if (event.target !== rows) return
+        finishClose()
       }
       yield* Effect.acquireRelease(
         Effect.sync(() => {
@@ -213,6 +277,7 @@ const SmoothClose = Mount.make(
         }),
         () =>
           Effect.sync(() => {
+            clearTimeout(fallbackTimer)
             summary.removeEventListener("click", onClick)
             rows.removeEventListener("transitionend", onTransitionEnd)
           })
@@ -237,6 +302,10 @@ const ScrollToNow = Mount.make(
             const anchor = list.querySelector<HTMLElement>(".panel-anchor")
             if (anchor === null) return
             scrolledKey = key
+            if (list.querySelector(".panel-earlier") !== null) {
+              list.scrollTop = 0
+              return
+            }
             const margin = parseFloat(getComputedStyle(anchor).scrollMarginTop) || 0
             list.scrollTop += anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - margin
           })
@@ -275,57 +344,95 @@ const ActiveChipInView = Mount.make(
     })
 )
 
+export const SheetState = Schema.Literals(["collapsed", "folded", "open"])
+export type SheetState = typeof SheetState.Type
+
 export const Sheet = Mount.makeStream(
   "Sheet",
   { args: { key: Schema.String, isOpening: Schema.Boolean } },
   (sheet: HTMLElement, _args, changes) =>
-    Stream.callback<boolean>(Effect.fnUntraced(function*(queue) {
-      let measuredDetents: { half: number; full: number } | null = null
+    Stream.callback<SheetState>(Effect.fnUntraced(function*(queue) {
+      let measuredDetents: { min: number; fold: number; half: number; full: number; isCollapsible: boolean } | null = null
       const detents = () => {
         if (measuredDetents !== null) return measuredDetents
         const card = sheet.querySelector<HTMLElement>(".sheet-card")
+        const fold = sheet.querySelector<HTMLElement>(".sheet-fold")
         const half = sheet.querySelector<HTMLElement>(".sheet-half")
-        if (card === null || half === null) return null
-        measuredDetents = { half: half.offsetTop, full: card.offsetTop - parseFloat(getComputedStyle(card).scrollMarginTop) }
+        if (card === null || fold === null || half === null) return null
+        measuredDetents = {
+          min: sheet.clientHeight - card.offsetTop,
+          fold: fold.offsetTop,
+          half: half.offsetTop,
+          full: card.offsetTop - parseFloat(getComputedStyle(card).scrollMarginTop),
+          isCollapsible: fold.offsetTop > 0
+        }
         return measuredDetents
       }
+      let visibleHeight = 0
       let frame = 0
       const stop = () => {
         cancelAnimationFrame(frame)
         sheet.style.scrollSnapType = ""
       }
-      const glide = (top: number | (() => number)) => {
+      const glide = (top: number | (() => number), startFrom?: number) => {
         stop()
-        const from = sheet.scrollTop
+        const from = startFrom ?? sheet.scrollTop
         const start = performance.now()
         sheet.style.scrollSnapType = "none"
+        if (startFrom !== undefined) sheet.scrollTop = from
         const step = (now: number) => {
           const progress = Math.min(1, (now - start) / SHEET_GLIDE_MS)
           const eased = 1 - (1 - progress) ** 3
           const target = typeof top === "number" ? top : top()
-          sheet.scrollTop = from + (target - from) * eased
+          const next = from + (target - from) * eased
+          sheet.scrollTop = next
+          const points = detents()
+          if (points !== null) visibleHeight = points.min + next
           if (progress < 1) frame = requestAnimationFrame(step)
           else stop()
         }
         frame = requestAnimationFrame(step)
       }
 
-      let isFolded: boolean | null = null
-      const reportFolded = (isFoldedNow: boolean) => {
-        if (isFoldedNow === isFolded) return
-        isFolded = isFoldedNow
-        Queue.offerUnsafe(queue, isFolded)
+      let state: SheetState | null = null
+      const reportState = (nextState: SheetState) => {
+        if (nextState === state) return
+        state = nextState
+        Queue.offerUnsafe(queue, state)
       }
       let isFull = false
+      let isCollapsed = false
+      const setCollapsed = (next: boolean) => {
+        if (next === isCollapsed) return
+        isCollapsed = next
+        sheet.toggleAttribute("data-collapsed", isCollapsed)
+      }
+      const card = sheet.querySelector<HTMLElement>(".sheet-card")
       const markFull = () => {
         const points = detents()
+        if (points !== null && card !== null && sheet.clientHeight - card.offsetTop !== points.min) return
         const scrollTop = sheet.scrollTop
+        if (points !== null) visibleHeight = points.min + scrollTop
         const isFullNow = points !== null && scrollTop >= points.full - 1
         if (isFullNow !== isFull) {
           isFull = isFullNow
           sheet.toggleAttribute("data-full", isFull)
         }
-        if (sheet.style.scrollSnapType === "") reportFolded(points === null || scrollTop < points.half / 2)
+        setCollapsed(points !== null && points.isCollapsible && scrollTop <= points.fold * 0.35)
+        if (sheet.style.scrollSnapType === "") {
+          if (points === null) reportState("folded")
+          else if (points.isCollapsible && scrollTop < points.fold / 2) reportState("collapsed")
+          else if (scrollTop < (points.fold + points.half) / 2) reportState("folded")
+          else reportState("open")
+        }
+      }
+      const onCardClick = () => {
+        if (!isCollapsed) return
+        const points = detents()
+        if (points === null || !points.isCollapsible) return
+        setCollapsed(false)
+        reportState("folded")
+        glide(() => detents()?.fold ?? points.fold)
       }
 
       yield* Effect.acquireRelease(
@@ -333,6 +440,7 @@ export const Sheet = Mount.makeStream(
           sheet.addEventListener("touchstart", stop, { passive: true })
           sheet.addEventListener("wheel", stop, { passive: true })
           sheet.addEventListener("scroll", markFull, { passive: true })
+          card?.addEventListener("click", onCardClick)
         }),
         () =>
           Effect.sync(() => {
@@ -340,18 +448,21 @@ export const Sheet = Mount.makeStream(
             sheet.removeEventListener("touchstart", stop)
             sheet.removeEventListener("wheel", stop)
             sheet.removeEventListener("scroll", markFull)
+            card?.removeEventListener("click", onCardClick)
           })
       )
 
-      const card = sheet.querySelector<HTMLElement>(".sheet-card")
       const isWide = matchMedia("(min-width: 640px)")
       const isReducedMotion = matchMedia("(prefers-reduced-motion: reduce)")
       let isCutFitted = false
+      let areaFoldFitted = false
       const cutMidRow = () => {
-        if (isCutFitted) return
         const isDesktop = isWide.matches
+        const isArea = !isDesktop && card?.querySelector(".panel.area") !== null
+        if (isCutFitted && (!isArea || areaFoldFitted)) return
         const box = isDesktop ? card?.querySelector<HTMLElement>(".panel") : card
         const half = sheet.querySelector<HTMLElement>(".sheet-half")
+        const fold = sheet.querySelector<HTMLElement>(".sheet-fold")
         if (box == null || half === null) return
         const listScroll = box.querySelector(".panel-list")?.scrollTop ?? 0
         const boxTop = box.getBoundingClientRect().top - listScroll
@@ -359,6 +470,21 @@ export const Sheet = Mount.makeStream(
         const rows = [...box.querySelectorAll<HTMLElement>(".panel-row")]
           .filter((row) => row.closest("details:not([open]) .panel-earlier-list") === null)
           .map((row) => row.getBoundingClientRect())
+        if (isArea && !isCollapsed && fold !== null && !areaFoldFitted) {
+          const foldRow = rows[Math.min(rows.length, 2) - 1]
+          const main = sheet.parentElement
+          if (foldRow !== undefined && foldRow.height > 0 && main !== null) {
+            areaFoldFitted = rows.length >= 2
+            const nextFolded = `${Math.ceil(foldRow.bottom - boxTop)}px`
+            if (nextFolded !== main.style.getPropertyValue("--area-folded")) {
+              const isRestingAtFold = sheet.style.scrollSnapType === "" && Math.abs(sheet.scrollTop - fold.offsetTop) < 2
+              main.style.setProperty("--area-folded", nextFolded)
+              measuredDetents = null
+              if (isRestingAtFold) glide(() => detents()?.fold ?? fold.offsetTop)
+            }
+          }
+        }
+        if (isCutFitted) return
         const crossing = rows.find((rect) => rect.height > 0 && rect.bottom - boxTop > line)
         const middle = crossing === undefined ? null : (crossing.top + crossing.bottom) / 2 - boxTop
         isCutFitted = middle !== null
@@ -367,17 +493,19 @@ export const Sheet = Mount.makeStream(
           else box.style.setProperty("--panel-cut", `${middle}px`)
           return
         }
-        const nextTop = middle === null ? "" : `calc(${middle}px - var(--sheet-folded))`
+        const nextTop = middle === null ? "" : `calc(${middle}px - var(--sheet-min))`
         if (nextTop === half.style.top) return
         const isRestingAtHalf = sheet.style.scrollSnapType === "" && Math.abs(sheet.scrollTop - half.offsetTop) < 2
-        if (isRestingAtHalf) glide(() => half.offsetTop)
         half.style.top = nextTop
         measuredDetents = null
+        if (isRestingAtHalf) glide(() => detents()?.half ?? half.offsetTop)
       }
       const recut = () => {
         measuredDetents = null
         isCutFitted = false
+        areaFoldFitted = false
         cutMidRow()
+        markFull()
       }
       yield* Effect.acquireRelease(
         Effect.sync(() => addEventListener("resize", recut)),
@@ -398,17 +526,27 @@ export const Sheet = Mount.makeStream(
       let isFirst = true
       yield* Stream.runForEach(changes, ({ isOpening }) =>
         Effect.sync(() => {
+          measuredDetents = null
           isCutFitted = false
+          areaFoldFitted = false
           const content = sheet.querySelector(".sheet-content")
           contentSize.disconnect()
           if (content !== null) contentSize.observe(content)
           const points = detents()
           if (points === null) return
-          const top = isOpening ? points.half : 0
-          reportFolded(!isOpening)
-          const isMoving = Math.abs(top - sheet.scrollTop) > 2
-          if (isFirst) sheet.scrollTop = top
-          else if (isMoving) glide(isOpening ? () => detents()?.half ?? top : top)
+          const top = isOpening ? points.half : points.fold
+          setCollapsed(false)
+          reportState(isOpening ? "open" : "folded")
+          const from = isFirst ? top : Math.max(0, visibleHeight - points.min)
+          const isMoving = !isWide.matches && Math.abs(top - from) > 2
+          if (isFirst) {
+            sheet.scrollTop = top
+            visibleHeight = points.min + top
+          } else if (isMoving) {
+            glide(isOpening ? () => detents()?.half ?? top : () => detents()?.fold ?? top, from)
+          } else if (!isWide.matches) {
+            visibleHeight = points.min + sheet.scrollTop
+          }
           if (!isFirst && !isReducedMotion.matches && (isWide.matches || !isMoving)) {
             card?.animate([
               { easing: "cubic-bezier(0.37, 0, 0.63, 1)" },
@@ -480,7 +618,7 @@ export const SelectionPanel = <M>(
         h.span.class(`route-badge mode-${departure.mode}`).children(departure.route),
         h.a
           .class(hasStopTag || departure.hasAlert ? "panel-row-name panel-stop-row" : "panel-row-name")
-          .attrs({ href: AppRoute.Trip.href({ params: { id: departure.trip } }) })
+          .attrs({ href: tripHref(departure.trip) })
           .children(
             h.span.class("panel-stop-name").children(departure.headsign),
             departure.hasAlert && h.span.class("row-alert").children(WarningIcon(h)),
@@ -489,7 +627,7 @@ export const SelectionPanel = <M>(
             isPlaceView && headingArrow(h, rowHeading, mapBearing)
           ),
         ...rowTimes(h, departure, departure.isCanceled, (time) =>
-          departure.isPassed ? clock.format(time * 1000) : departureTime(time, activeDepartures?.now ?? 0))
+          departure.isPassed ? formatClock(time) : departureTime(time, (activeDepartures ?? options.departures)?.now ?? 0))
       )
     }
     return h.section.class("panel").children(
@@ -505,13 +643,13 @@ export const SelectionPanel = <M>(
       shownStop !== null && shownStop.place !== null && siblingStops.length > 1 && h.nav.class("panel-platforms").onMount(ActiveChipInView({ id: route.params.id })).children(
         h.a
           .class(isPlaceView ? "platform-chip is-active" : "platform-chip")
-          .attrs({ href: AppRoute.Stop.href({ params: { id: shownStop.place } }) })
+          .attrs({ href: stopHref(shownStop.place) })
           .children("All"),
         ...siblingStops.map((sibling) => {
           const label = sibling.platform ?? fallbackStopLabel(sibling)
           return h.a
             .class(sibling.id === route.params.id ? "platform-chip is-active" : "platform-chip")
-            .attrs({ href: AppRoute.Stop.href({ params: { id: sibling.id } }) })
+            .attrs({ href: stopHref(sibling.id) })
             .children(
               h.span.class(`platform-chip-dot mode-${sibling.mode}`),
               label,
@@ -557,23 +695,50 @@ export const SelectionPanel = <M>(
   const hasMeta = badge !== null || showSpeed || isCanceled || isEnded
   const canFollow = !isEnded && options.vehicle !== null && options.onToggleFollow !== undefined
 
+  const tripStopTimes = (stop: typeof TripStop.Type, index: number, isStopCanceled: boolean) => {
+    const isIntermediate = index > 0 && index < stops.length - 1
+    if (isIntermediate) {
+      const arrLive = stop.liveArrival
+      const depLive = stop.liveDeparture !== null ? stop.liveDeparture : stop.liveTime
+      const hasLiveArr = !isStopCanceled && arrLive !== null
+      const hasLiveDep = !isStopCanceled && depLive !== null
+      const hasDwell = hasLiveArr && hasLiveDep
+        ? depLive - arrLive > SHOWN_DWELL_SECONDS
+        : !hasLiveArr && !hasLiveDep && stop.departure - stop.arrival > SHOWN_DWELL_SECONDS
+      if (hasDwell) {
+        return [
+          h.div.class("panel-stop-times").children(
+            h.span.class("panel-stop-time-line").children(
+              ...rowTimes(h, { time: stop.arrival, liveTime: arrLive }, isStopCanceled, formatClock, "panel-row-time is-arrival")
+            ),
+            h.span.class("panel-stop-time-line").children(
+              ...rowTimes(h, { time: stop.departure, liveTime: depLive }, isStopCanceled, formatClock)
+            )
+          )
+        ]
+      }
+    }
+    return rowTimes(h, stop, isStopCanceled, formatClock)
+  }
+
   const passedCount = nextIndex === -1 ? stops.length : nextIndex
   const earlierCount = isCanceled || passedCount <= 2 ? 0 : passedCount - 1
   const stopRows = (from: number, to: number) =>
     stops.slice(from, to).flatMap((stop, offset) => {
       const index = from + offset
       const isRowPassed = !isCanceled && (isEnded || stop.isPassed)
+      const isStopCanceled = isCanceled || stop.isSkipped
       return [
         !isCanceled && !isEnded && index === nextIndex && h.li.class(`panel-bus panel-anchor mode-${badge?.mode ?? ""}`),
-        h.li.class(rowClass(isCanceled || stop.isSkipped, isRowPassed, false)).children(
+        h.li.class(rowClass(isStopCanceled, isRowPassed, false)).children(
           h.a
             .class("panel-row-name panel-stop-row")
-            .attrs({ href: AppRoute.Stop.href({ params: { id: stop.id } }) })
+            .attrs({ href: stopHref(stop.id) })
             .children(
               h.span.class("panel-stop-name").children(stop.name),
               platformBadge(h, stop.platform)
             ),
-          ...rowTimes(h, stop, isCanceled || stop.isSkipped, (time) => clock.format(time * 1000))
+          ...tripStopTimes(stop, index, isStopCanceled)
         )
       ]
     })
@@ -652,21 +817,31 @@ export const AreaSheet = <M>(
 ) => {
   const lines = area?.lines ?? []
   const now = area?.now ?? 0
+  const departureEpoch = (departure: typeof Departure.Type) =>
+    departure.isCanceled ? departure.time : departure.liveTime ?? departure.time
   const minutesUntil = (departure: typeof Departure.Type) =>
-    Math.max(0, Math.round(((departure.liveTime ?? departure.time) * 1000 - now) / 60_000))
+    Math.max(0, Math.floor((departureEpoch(departure) * 1000 - now) / 60_000))
   const firstTime = (departure: typeof Departure.Type) => {
     const minutes = minutesUntil(departure)
     if (minutes === 0) return "now"
     if (minutes < 60) return `${minutes} min`
-    return clock.format((departure.liveTime ?? departure.time) * 1000)
+    return formatClock(departureEpoch(departure))
   }
   const laterTimes = (departures: ReadonlyArray<typeof Departure.Type>) => {
-    if (!departures.every((departure) => minutesUntil(departure) < 60)) {
-      return departures.map((departure) => clock.format((departure.liveTime ?? departure.time) * 1000)).join(", ")
-    }
-    const mins = departures.map(minutesUntil)
-    if (mins.every((m) => m > 0)) return `${mins.join(", ")} min`
-    return mins.map((m) => m === 0 ? "now" : `${m} min`).join(", ")
+    const useClock = !departures.every((departure) => minutesUntil(departure) < 60)
+    const mins = useClock ? [] : departures.map(minutesUntil)
+    const useBareMinutes = !useClock && mins.every((m) => m > 0)
+    return departures.flatMap((departure, index) => {
+      const label = useClock
+        ? formatClock(departureEpoch(departure))
+        : useBareMinutes
+        ? (index === departures.length - 1 ? `${mins[index]} min` : String(mins[index]))
+        : mins[index] === 0
+        ? "now"
+        : `${mins[index]} min`
+      const node = departure.isCanceled ? h.span.class("is-canceled").children(label) : label
+      return index === 0 ? [node] : [", ", node]
+    })
   }
 
   const lineKey = (line: typeof Line.Type) => `${line.mode} ${line.route} ${line.headsign} ${line.stop}`
@@ -677,8 +852,13 @@ export const AreaSheet = <M>(
       ...lines.map((line) => {
         const [first, ...later] = line.departures
         if (first === undefined) return false
-        const href = AppRoute.Trip.href({ params: { id: first.trip } })
+        const href = tripHref(first.trip)
         const isAllCanceled = line.departures.every((d) => d.isCanceled)
+        const firstTimeClass = first.isCanceled
+          ? "panel-row-time is-canceled"
+          : first.liveTime !== null
+          ? "panel-row-time is-live"
+          : "panel-row-time"
         return h.li.class(rowClass(isAllCanceled, false, false)).key(lineKey(line)).children(
           h.span.class(`route-badge mode-${line.mode}`).children(line.route),
           h.a
@@ -693,10 +873,8 @@ export const AreaSheet = <M>(
               )
             ),
           h.div.class("area-row-times").children(
-            h.time
-              .class(first.liveTime !== null && !first.isCanceled ? "panel-row-time is-live" : "panel-row-time")
-              .children(firstTime(first)),
-            later.length > 0 && h.span.class("area-row-later").children(laterTimes(later))
+            h.time.class(firstTimeClass).children(firstTime(first)),
+            later.length > 0 && h.span.class("area-row-later").children(...laterTimes(later))
           )
         )
       })

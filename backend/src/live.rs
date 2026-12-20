@@ -1,12 +1,9 @@
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use wtransport::error::SendDatagramError;
 use wtransport::{Connection, RecvStream, SendStream};
@@ -14,12 +11,17 @@ use wtransport::{Connection, RecvStream, SendStream};
 use crate::alerts::{Alerts, FeedAlert};
 use crate::feeds::{Vehicle, VehicleStopStatus};
 use crate::gtfs::{Located, Network};
+use crate::protocol::{
+    DETAIL_KIND, DETAIL_RECORD_BYTES, Info, MAX_DATAGRAM_BYTES, MAX_WANTED_LINE_BYTES,
+    METERS_PER_DEGREE, OVERVIEW_KIND, OVERVIEW_RECORD_BYTES, PanelSnapshot, REGIONAL_OVERVIEW_ZOOM,
+    RateLimiter, SnapshotPayload, Status, TILE_ZOOM, TRIP_TILE_ZOOM, VehicleMeta, VehicleMetas,
+    WIDE_OVERVIEW_KIND, WIDE_OVERVIEW_ZOOM, WIDE_WILDCARD, Wanted, collect_infos, detail_record,
+    info_json, overview_record, pack, panel_watch_key, read_bounded_line, render_panel, tile_of,
+    vehicles_json_line,
+};
 use crate::realtime::{self, TripDescriptor, TripUpdate};
 use crate::tiles;
-use crate::timetable::{
-    AreaPayload, LiveTrip, MAX_AREA_RADIUS_METERS, Mode, StopIndex, StopPayload, TripIndex,
-    TripPayload,
-};
+use crate::timetable::{LiveTrip, TripIndex};
 use crate::tracker::{Observation, StopEvent, StopEventKind, TrackedTrip};
 use crate::trains::{self, Train, TrainLocation};
 
@@ -29,38 +31,22 @@ const REGIONAL_OVERVIEW_TICKS: u64 = 25;
 const WIDE_OVERVIEW_TICKS: u64 = 80;
 const FORGET_TICKS: u64 = 600;
 const ALERT_CHECK_TICKS: u64 = 100;
-const TILE_ZOOM: u8 = 10;
-const TRIP_TILE_ZOOM: u8 = 12;
-const REGIONAL_OVERVIEW_ZOOM: u8 = 8;
-const WIDE_OVERVIEW_ZOOM: u8 = 6;
-const WIDE_WILDCARD: &str = "6/*";
 const WIDE_TILE_PIXELS: f64 = 512.0;
 const WIDE_CELL_PIXELS: f64 = 4.0;
-const MAX_DATAGRAM_BYTES: usize = 1000;
-const DETAIL_RECORD_BYTES: usize = 37;
-const OVERVIEW_RECORD_BYTES: usize = 24;
 const MAX_SHAPE_BATCH_KEYS: usize = 64;
 const MAX_SHAPE_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_SHAPE_STREAMS: usize = 8;
-const MAX_WANTED_LINE_BYTES: usize = 16 * 1024;
-const MAX_WANTED_TILES: usize = 128;
-const MAX_WANTED_OVERVIEW: usize = 128;
-const MAX_WANTED_VEHICLES: usize = 64;
-const MAX_KEY_BYTES: usize = 256;
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const SHAPE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FUTURE_VEHICLE_SECONDS: i64 = 5 * 60;
-const PANEL_TIME_BUCKET_SECONDS: i64 = 15;
 const QUEUED_TICKS: usize = 32;
 const VEHICLE_KEEP: Duration = Duration::from_secs(2 * 60);
 const OVERVIEW_FRESH: Duration = Duration::from_secs(12);
 const COUPLED_METERS: f64 = 500.0;
 const WIDE_OVERVIEW_FRESH: Duration = Duration::from_secs(45);
+const METRO_FRESH: Duration = Duration::from_secs(30);
 const TRAIN_FRESH: Duration = Duration::from_secs(90);
 const TRIP_KEEP_SECONDS: i64 = 30 * 60;
-const OVERVIEW_KIND: u8 = 0;
-const DETAIL_KIND: u8 = 1;
-const WIDE_OVERVIEW_KIND: u8 = 2;
 const OFF_ROUTE_METERS: f64 = 100.0;
 const SHOW_BEFORE_START_SECONDS: i64 = 5 * 60;
 const START_WAIT_METERS: f64 = 200.0;
@@ -68,7 +54,8 @@ const EARLY_DEPARTURE_METERS: f64 = 2000.0;
 const ENDED_AFTER_SECONDS: i64 = 2 * 60;
 const HIDE_ENDED_AFTER_SECONDS: i64 = 5 * 60;
 const MAX_TRANSITION_GAP_SECONDS: i64 = 30;
-const METERS_PER_DEGREE: f64 = 111_320.0;
+const WANTED_RATE_BURST: f64 = 25.0;
+const WANTED_RATE_PER_SEC: f64 = 12.0;
 
 pub enum Input {
     Vehicle(Vehicle),
@@ -91,35 +78,16 @@ pub enum Input {
     TrainUpdate(Train),
     TrainSnapshot(Vec<Train>),
     TrainLocation(TrainLocation),
-    Reset(Arc<Network>),
     Join(oneshot::Sender<Joined>),
     Snapshot {
         ids: Vec<String>,
         tiles: Vec<String>,
-        reply: oneshot::Sender<(Vec<Vec<u8>>, Vec<(u32, VehicleMeta)>)>,
+        reply: oneshot::Sender<SnapshotPayload>,
     },
 }
 
 type TileDatagrams = HashMap<String, Vec<Vec<u8>>>;
 type TileRecords = HashMap<String, Vec<u8>>;
-
-#[derive(Clone)]
-pub struct VehicleMeta {
-    version: u64,
-    json: Arc<str>,
-}
-
-type VehicleMetas = HashMap<u32, VehicleMeta>;
-
-#[derive(Default)]
-struct PanelSnapshot {
-    network: Arc<Network>,
-    live_trips: HashMap<TripIndex, Arc<LiveTrip>>,
-    tile_versions: HashMap<(u32, u32), u64>,
-    trip_versions: HashMap<TripIndex, u64>,
-    vehicle_trips: HashMap<String, TripIndex>,
-    alerts: Arc<Alerts>,
-}
 
 pub struct Joined {
     ticks: broadcast::Receiver<Arc<Tick>>,
@@ -127,23 +95,6 @@ pub struct Joined {
     regional_overview: Arc<TileRecords>,
     wide_overview: Arc<TileRecords>,
     vehicle_metas: Arc<VehicleMetas>,
-}
-
-#[derive(Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Status {
-    Running,
-    OffRoute,
-    Ended,
-}
-
-#[derive(PartialEq)]
-struct Info {
-    mode: String,
-    route: String,
-    shape: Option<String>,
-    trip: Option<String>,
-    status: Status,
 }
 
 struct TrackedVehicle {
@@ -161,117 +112,6 @@ struct TrackedVehicle {
     time: u64,
     seen_at: Instant,
     last_detail: Vec<u8>,
-}
-
-#[derive(Deserialize, Clone, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-enum WantedPanel {
-    Area {
-        lon: f64,
-        lat: f64,
-        radius: f64,
-        modes: Vec<Mode>,
-    },
-    Stop {
-        id: String,
-        key: String,
-    },
-    Trip {
-        id: String,
-        key: String,
-    },
-    Vehicle {
-        id: String,
-        key: String,
-    },
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct Wanted {
-    #[serde(default)]
-    tiles: HashSet<String>,
-    #[serde(default)]
-    overview: HashSet<String>,
-    #[serde(default)]
-    vehicles: HashSet<String>,
-    #[serde(default)]
-    panel: Option<WantedPanel>,
-}
-
-impl Wanted {
-    fn validate(&mut self) -> anyhow::Result<()> {
-        if self.tiles.len() > MAX_WANTED_TILES
-            || self.overview.len() > MAX_WANTED_OVERVIEW
-            || self.vehicles.len() > MAX_WANTED_VEHICLES
-        {
-            anyhow::bail!("wanted set exceeds limit");
-        }
-        if self
-            .tiles
-            .iter()
-            .chain(self.overview.iter())
-            .chain(self.vehicles.iter())
-            .any(|k| k.len() > MAX_KEY_BYTES)
-        {
-            anyhow::bail!("wanted key too long");
-        }
-        if let Some(panel) = &mut self.panel {
-            match panel {
-                WantedPanel::Area {
-                    lon,
-                    lat,
-                    radius,
-                    modes,
-                } => {
-                    if !lon.is_finite()
-                        || !lat.is_finite()
-                        || !radius.is_finite()
-                        || !(-180.0..=180.0).contains(lon)
-                        || !(-85.05112878..=85.05112878).contains(lat)
-                        || *radius < 0.0
-                    {
-                        anyhow::bail!("invalid area panel parameters");
-                    }
-                    *radius = radius.min(MAX_AREA_RADIUS_METERS);
-                    if modes.len() > 8 {
-                        anyhow::bail!("too many area modes");
-                    }
-                    let mut deduped = Vec::with_capacity(modes.len());
-                    for &mode in modes.iter() {
-                        if !deduped.contains(&mode) {
-                            deduped.push(mode);
-                        }
-                    }
-                    *modes = deduped;
-                }
-                WantedPanel::Stop { id, key }
-                | WantedPanel::Trip { id, key }
-                | WantedPanel::Vehicle { id, key } => {
-                    if id.len() > MAX_KEY_BYTES || key.len() > MAX_KEY_BYTES {
-                        anyhow::bail!("panel key too long");
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-enum PanelContent {
-    Area {
-        lines: Vec<crate::timetable::PanelLine>,
-    },
-    Stop {
-        key: String,
-        value: Option<StopPayload>,
-    },
-    Trip {
-        key: String,
-        value: Option<TripPayload>,
-    },
 }
 
 pub struct Tick {
@@ -311,9 +151,21 @@ struct Live {
     alerts: Arc<Alerts>,
     tick: u64,
     sender: broadcast::Sender<Arc<Tick>>,
+    unmatched: mpsc::UnboundedSender<String>,
+    unmatched_cities: HashSet<String>,
 }
 
 impl Live {
+    fn remove_vehicle(&mut self, number: u32) {
+        if let Some(removed) = self.vehicles.remove(&number) {
+            self.vehicle_details.remove(&removed.id);
+            self.infos_dirty = true;
+            if let Some(old_trip) = removed.trip {
+                self.panel_dirty_trips.insert(old_trip);
+            }
+        }
+    }
+
     fn see(&mut self, mut vehicle: Vehicle) {
         let is_valid_position = vehicle.lat.is_finite()
             && vehicle.lon.is_finite()
@@ -363,6 +215,13 @@ impl Live {
             .trip
             .as_ref()
             .and_then(|trip| timetable.find(&vehicle.city, trip, vehicle_time));
+        let has_trip_id = vehicle
+            .trip
+            .as_ref()
+            .is_some_and(|trip| trip.trip_id.is_some());
+        if trip.is_none() && has_trip_id && self.unmatched_cities.insert(vehicle.city.clone()) {
+            let _ = self.unmatched.send(vehicle.city.clone());
+        }
         let route_key = vehicle.trip.as_ref().and_then(|trip| {
             Some(format!(
                 "{}:route:{}:{}",
@@ -398,13 +257,7 @@ impl Live {
                 let is_early_departure = located.is_some()
                     && distance_to_start.is_some_and(|distance| distance <= EARLY_DEPARTURE_METERS);
                 if is_too_early || (!is_at_start && !is_early_departure) {
-                    if let Some(removed) = self.vehicles.remove(&number) {
-                        self.vehicle_details.remove(&removed.id);
-                        self.infos_dirty = true;
-                        if let Some(old_trip) = removed.trip {
-                            self.panel_dirty_trips.insert(old_trip);
-                        }
-                    }
+                    self.remove_vehicle(number);
                     return;
                 }
             }
@@ -414,33 +267,23 @@ impl Live {
                     .expected_end(stop_times)
                     .is_some_and(|ends_at| now > ends_at + HIDE_ENDED_AFTER_SECONDS)
             {
-                if let Some(removed) = self.vehicles.remove(&number) {
-                    self.vehicle_details.remove(&removed.id);
-                    self.infos_dirty = true;
-                    if let Some(old_trip) = removed.trip {
-                        self.panel_dirty_trips.insert(old_trip);
-                    }
-                }
+                self.remove_vehicle(number);
                 return;
             }
             if vehicle.mode == "metro" {
+                let now_instant = Instant::now();
                 let is_coupled_double = self.metro_trips.get(&trip).is_some_and(|&shown| {
                     shown != number
                         && self.vehicles.get(&shown).is_some_and(|other| {
                             other.trip == Some(trip)
-                                && is_vehicle_fresh(other, Instant::now(), OVERVIEW_FRESH)
+                                && now_instant.saturating_duration_since(other.seen_at)
+                                    < OVERVIEW_FRESH
                                 && meters_between([other.lon, other.lat], [vehicle.lon, vehicle.lat])
                                     <= COUPLED_METERS
                         })
                 });
                 if is_coupled_double {
-                    if let Some(removed) = self.vehicles.remove(&number) {
-                        self.vehicle_details.remove(&removed.id);
-                        self.infos_dirty = true;
-                        if let Some(old_trip) = removed.trip {
-                            self.panel_dirty_trips.insert(old_trip);
-                        }
-                    }
+                    self.remove_vehicle(number);
                     return;
                 }
                 self.metro_trips.insert(trip, number);
@@ -549,13 +392,7 @@ impl Live {
                     .and_then(|tracked| tracked.expected_end(stop_times))
                     .or(stop_times.last().map(|stop_time| stop_time.arrival()));
                 if ends_at.is_some_and(|ends_at| now > ends_at + HIDE_ENDED_AFTER_SECONDS) {
-                    if let Some(removed) = self.vehicles.remove(&number) {
-                        self.vehicle_details.remove(&removed.id);
-                        self.infos_dirty = true;
-                        if let Some(old_trip) = removed.trip {
-                            self.panel_dirty_trips.insert(old_trip);
-                        }
-                    }
+                    self.remove_vehicle(number);
                     return;
                 }
                 let is_before_start = stop_times
@@ -603,25 +440,21 @@ impl Live {
             }
         }
 
-        let mut detail = Vec::with_capacity(DETAIL_RECORD_BYTES);
-        detail.extend(number.to_le_bytes());
-        let flags = vehicle.is_door_open.is_some() as u8
-            | ((vehicle.is_door_open == Some(true)) as u8) << 1
-            | (effective_is_at_stop.is_some() as u8) << 2
-            | ((effective_is_at_stop == Some(true)) as u8) << 3;
-        detail.push(flags);
-        detail.extend(((vehicle.lat * 1e7).round() as i32).to_le_bytes());
-        detail.extend(((vehicle.lon * 1e7).round() as i32).to_le_bytes());
-        detail.extend((vehicle.time as u32).to_le_bytes());
-        for value in [
-            vehicle.speed,
-            vehicle.heading,
-            vehicle.acceleration,
-            distance,
-            stop_distance,
-        ] {
-            detail.extend((value.unwrap_or(f64::NAN) as f32).to_le_bytes());
-        }
+        let detail = detail_record(
+            number,
+            vehicle.is_door_open,
+            effective_is_at_stop,
+            vehicle.lat,
+            vehicle.lon,
+            vehicle.time,
+            [
+                vehicle.speed,
+                vehicle.heading,
+                vehicle.acceleration,
+                distance,
+                stop_distance,
+            ],
+        );
         let detail_tile = tile_of(TILE_ZOOM, vehicle.lon, vehicle.lat);
         self.details
             .entry(detail_tile.clone())
@@ -780,19 +613,32 @@ impl Live {
     }
 
     fn reset(&mut self, network: Arc<Network>) {
-        self.network = network;
+        let previous = std::mem::replace(&mut self.network, network.clone());
+        let translate = |trip: TripIndex| previous.timetable.same_trip_in(trip, &network.timetable);
         self.rebuild_alerts();
-        self.tracked.clear();
+        self.tracked = std::mem::take(&mut self.tracked)
+            .into_iter()
+            .filter_map(|(trip, tracked)| Some((translate(trip)?, tracked)))
+            .collect();
+        self.metro_trips = std::mem::take(&mut self.metro_trips)
+            .into_iter()
+            .filter_map(|(trip, number)| Some((translate(trip)?, number)))
+            .collect();
+        self.unmatched_cities.clear();
         self.panel_dirty_trips.clear();
-        self.metro_trips.clear();
         self.trip_tiles_cache.clear();
         self.panel_seq += 1;
         self.panel_reset_dirty = true;
         self.numbers
             .retain(|_, number| self.vehicles.contains_key(number));
         for (&number, vehicle) in &mut self.vehicles {
-            vehicle.trip = None;
-            vehicle.stop_state = None;
+            vehicle.trip = vehicle.trip.and_then(translate);
+            vehicle.stop_state = vehicle.stop_state.and_then(|(trip, sequence, status, time)| {
+                Some((translate(trip)?, sequence, status, time))
+            });
+            if vehicle.trip.is_some() {
+                continue;
+            }
             vehicle.located = None;
             if vehicle.info.trip.is_some()
                 || vehicle.info.shape.is_some()
@@ -832,11 +678,7 @@ impl Live {
         }
     }
 
-    fn snapshot(
-        &self,
-        ids: &[String],
-        tiles: &[String],
-    ) -> (Vec<Vec<u8>>, Vec<(u32, VehicleMeta)>) {
+    fn snapshot(&self, ids: &[String], tiles: &[String]) -> SnapshotPayload {
         let mut included = HashSet::new();
         let mut records = Vec::new();
         let mut metas = Vec::new();
@@ -1032,27 +874,31 @@ impl Live {
         if self.vehicles.len() != before_count {
             self.infos_dirty = true;
         }
-        if self.tick % ALERT_CHECK_TICKS == 0 && self.alerts.is_outdated(Utc::now().timestamp()) {
+        if self.tick.is_multiple_of(ALERT_CHECK_TICKS)
+            && self.alerts.is_outdated(Utc::now().timestamp())
+        {
             self.rebuild_alerts();
         }
-        if self.tick % FORGET_TICKS == 0 {
+        if self.tick.is_multiple_of(FORGET_TICKS) {
             let cutoff = Utc::now().timestamp() - TRIP_KEEP_SECONDS;
             self.tracked.retain(|_, trip| trip.updated_at >= cutoff);
             self.metro_trips
                 .retain(|_, number| self.vehicles.contains_key(number));
+            self.numbers
+                .retain(|_, number| self.vehicles.contains_key(number));
         }
 
-        let regional_updated = self.tick % REGIONAL_OVERVIEW_TICKS == 0;
+        let regional_updated = self.tick.is_multiple_of(REGIONAL_OVERVIEW_TICKS);
         if regional_updated {
             self.regional_overview = Arc::new(build_regional_overview(&self.vehicles, now));
         }
         let wide_updated =
-            self.tick == REGIONAL_OVERVIEW_TICKS || self.tick % WIDE_OVERVIEW_TICKS == 0;
+            self.tick == REGIONAL_OVERVIEW_TICKS || self.tick.is_multiple_of(WIDE_OVERVIEW_TICKS);
         if wide_updated {
             self.wide_overview = Arc::new(build_wide_overview(&self.vehicles, now));
         }
 
-        let panel_updated = if self.panel_reset_dirty || self.tick % TRIP_TICKS == 0 {
+        let panel_updated = if self.panel_reset_dirty || self.tick.is_multiple_of(TRIP_TICKS) {
             self.panel_reset_dirty = false;
             self.panel_dirty_trips.clear();
             self.panel_snapshot = self.build_panel_snapshot();
@@ -1102,24 +948,11 @@ impl Live {
     }
 }
 
-fn overview_record(number: u32, vehicle: &TrackedVehicle) -> Vec<u8> {
-    let mut record = Vec::with_capacity(24);
-    record.extend(number.to_le_bytes());
-    record.extend(((vehicle.lat * 1e7).round() as i32).to_le_bytes());
-    record.extend(((vehicle.lon * 1e7).round() as i32).to_le_bytes());
-    record.extend((vehicle.time as u32).to_le_bytes());
-    let distance = vehicle.located.as_ref().map(|located| located.distance);
-    for value in [distance, vehicle.speed] {
-        record.extend((value.unwrap_or(f64::NAN) as f32).to_le_bytes());
-    }
-    record
-}
-
 fn is_vehicle_fresh(vehicle: &TrackedVehicle, now: Instant, default_fresh: Duration) -> bool {
-    let limit = if vehicle.info.mode == "train" {
-        TRAIN_FRESH
-    } else {
-        default_fresh
+    let limit = match vehicle.info.mode.as_str() {
+        "train" => TRAIN_FRESH.max(default_fresh),
+        "metro" => METRO_FRESH.max(default_fresh),
+        _ => default_fresh,
     };
     now.saturating_duration_since(vehicle.seen_at) < limit
 }
@@ -1129,14 +962,22 @@ fn build_regional_overview(
     now: Instant,
 ) -> TileRecords {
     let mut by_tile = TileRecords::new();
-    for (number, vehicle) in vehicles {
+    for (&number, vehicle) in vehicles {
         if !is_vehicle_fresh(vehicle, now, OVERVIEW_FRESH) {
             continue;
         }
+        let distance = vehicle.located.as_ref().map(|located| located.distance);
         by_tile
             .entry(tile_of(REGIONAL_OVERVIEW_ZOOM, vehicle.lon, vehicle.lat))
             .or_default()
-            .extend(overview_record(*number, vehicle));
+            .extend(overview_record(
+                number,
+                vehicle.lat,
+                vehicle.lon,
+                vehicle.time,
+                distance,
+                vehicle.speed,
+            ));
     }
     by_tile
 }
@@ -1145,7 +986,7 @@ fn build_wide_overview(vehicles: &HashMap<u32, TrackedVehicle>, now: Instant) ->
     let cells_per_world =
         WIDE_TILE_PIXELS * 2f64.powi(WIDE_OVERVIEW_ZOOM as i32) / WIDE_CELL_PIXELS;
     let mut best: HashMap<(u64, u64, &str), (u32, &TrackedVehicle)> = HashMap::new();
-    for (number, vehicle) in vehicles {
+    for (&number, vehicle) in vehicles {
         if !is_vehicle_fresh(vehicle, now, WIDE_OVERVIEW_FRESH) {
             continue;
         }
@@ -1157,192 +998,28 @@ fn build_wide_overview(vehicles: &HashMap<u32, TrackedVehicle>, now: Instant) ->
         );
         best.entry(cell)
             .and_modify(|current| {
-                if *number < current.0 {
-                    *current = (*number, vehicle);
+                if number < current.0 {
+                    *current = (number, vehicle);
                 }
             })
-            .or_insert((*number, vehicle));
+            .or_insert((number, vehicle));
     }
     let mut by_tile = TileRecords::new();
     for (number, vehicle) in best.into_values() {
+        let distance = vehicle.located.as_ref().map(|located| located.distance);
         by_tile
             .entry(tile_of(WIDE_OVERVIEW_ZOOM, vehicle.lon, vehicle.lat))
             .or_default()
-            .extend(overview_record(number, vehicle));
+            .extend(overview_record(
+                number,
+                vehicle.lat,
+                vehicle.lon,
+                vehicle.time,
+                distance,
+                vehicle.speed,
+            ));
     }
     by_tile
-}
-
-fn info_json(number: u32, id: &str, info: &Info) -> String {
-    serde_json::to_string(&(number, id, &info.mode, &info.route, &info.shape, &info.trip, info.status)).unwrap()
-}
-
-fn collect_infos(
-    records: &[u8],
-    record_len: usize,
-    metas: &VehicleMetas,
-    known: &mut HashMap<u32, u64>,
-    out: &mut Vec<Arc<str>>,
-) {
-    for chunk in records.chunks_exact(record_len) {
-        let number = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        if let Some(meta) = metas.get(&number)
-            && known.get(&number).copied().unwrap_or(0) < meta.version
-        {
-            known.insert(number, meta.version);
-            out.push(meta.json.clone());
-        }
-    }
-}
-
-fn vehicles_json_line(infos: &[Arc<str>]) -> String {
-    let mut line = String::from("{\"vehicles\":[");
-    for (index, item) in infos.iter().enumerate() {
-        if index > 0 {
-            line.push(',');
-        }
-        line.push_str(item);
-    }
-    line.push_str("]}\n");
-    line
-}
-
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn area_z12_tiles(lon: f64, lat: f64, radius: f64) -> ((u32, u32), (u32, u32)) {
-    let cos_lat = lat.to_radians().cos().max(0.1);
-    let lon_reach = radius / (METERS_PER_DEGREE * cos_lat);
-    let lat_reach = radius / METERS_PER_DEGREE;
-    (
-        tiles::tile_of(TRIP_TILE_ZOOM, lon - lon_reach, lat + lat_reach),
-        tiles::tile_of(TRIP_TILE_ZOOM, lon + lon_reach, lat - lat_reach),
-    )
-}
-
-fn panel_watch_key(panel: &WantedPanel, snapshot: &PanelSnapshot, now: i64) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (Arc::as_ptr(&snapshot.network) as usize).hash(&mut hasher);
-    (Arc::as_ptr(&snapshot.alerts) as usize).hash(&mut hasher);
-    match panel {
-        WantedPanel::Area {
-            lon,
-            lat,
-            radius,
-            modes,
-        } => {
-            0u8.hash(&mut hasher);
-            lon.to_bits().hash(&mut hasher);
-            lat.to_bits().hash(&mut hasher);
-            radius.to_bits().hash(&mut hasher);
-            (now / PANEL_TIME_BUCKET_SECONDS).hash(&mut hasher);
-            modes.hash(&mut hasher);
-            let ((min_x, min_y), (max_x, max_y)) = area_z12_tiles(*lon, *lat, *radius);
-            for x in min_x..=max_x {
-                for y in min_y..=max_y {
-                    snapshot.tile_versions.get(&(x, y)).copied().unwrap_or(0).hash(&mut hasher);
-                }
-            }
-        }
-        WantedPanel::Stop { id, key } => {
-            1u8.hash(&mut hasher);
-            id.hash(&mut hasher);
-            key.hash(&mut hasher);
-            (now / PANEL_TIME_BUCKET_SECONDS).hash(&mut hasher);
-            for tile in snapshot.network.timetable.stop_tiles(id, TRIP_TILE_ZOOM) {
-                snapshot.tile_versions.get(&tile).copied().unwrap_or(0).hash(&mut hasher);
-            }
-        }
-        WantedPanel::Trip { id, key } => {
-            2u8.hash(&mut hasher);
-            id.hash(&mut hasher);
-            key.hash(&mut hasher);
-            (now / PANEL_TIME_BUCKET_SECONDS).hash(&mut hasher);
-            if let Some(trip_idx) = snapshot.network.timetable.trip_index(id) {
-                snapshot.trip_versions.get(&trip_idx).copied().unwrap_or(0).hash(&mut hasher);
-            }
-        }
-        WantedPanel::Vehicle { id, key } => {
-            3u8.hash(&mut hasher);
-            id.hash(&mut hasher);
-            key.hash(&mut hasher);
-            (now / PANEL_TIME_BUCKET_SECONDS).hash(&mut hasher);
-            let trip_idx = snapshot.vehicle_trips.get(id).copied();
-            trip_idx.hash(&mut hasher);
-            if let Some(trip_idx) = trip_idx {
-                snapshot.trip_versions.get(&trip_idx).copied().unwrap_or(0).hash(&mut hasher);
-            }
-        }
-    }
-    hasher.finish()
-}
-
-fn render_panel(
-    panel: &WantedPanel,
-    snapshot: &PanelSnapshot,
-    now: i64,
-) -> (u64, String) {
-    let timetable = &snapshot.network.timetable;
-    let content = match panel {
-        WantedPanel::Area {
-            lon,
-            lat,
-            radius,
-            modes,
-        } => {
-            let AreaPayload { lines, .. } =
-                timetable.area_panel(*lon, *lat, *radius, modes, &snapshot.live_trips, now);
-            PanelContent::Area { lines }
-        }
-        WantedPanel::Stop { id, key } => {
-            let value = timetable.stop_panel(id, &snapshot.live_trips, now).map(|mut value| {
-                value.alerts = snapshot.alerts.matching(None, None, &timetable.panel_stops(id));
-                for departure in &mut value.departures {
-                    departure.has_alert = timetable
-                        .trip_index(&departure.trip)
-                        .is_some_and(|trip| snapshot.alerts.has_trip_alert(trip));
-                }
-                value
-            });
-            PanelContent::Stop {
-                key: key.clone(),
-                value,
-            }
-        }
-        WantedPanel::Trip { id, key } => PanelContent::Trip {
-            key: key.clone(),
-            value: timetable.trip_index(id).map(|trip| trip_panel(snapshot, trip, now)),
-        },
-        WantedPanel::Vehicle { id, key } => PanelContent::Trip {
-            key: key.clone(),
-            value: snapshot
-                .vehicle_trips
-                .get(id)
-                .map(|&trip| trip_panel(snapshot, trip, now)),
-        },
-    };
-    let content_json = serde_json::to_string(&content).unwrap();
-    let hash = hash_bytes(content_json.as_bytes());
-    let now_ms = now * 1000;
-    let line = format!("{{\"panel\":{content_json},\"now\":{now_ms}}}\n");
-    (hash, line)
-}
-
-fn trip_panel(snapshot: &PanelSnapshot, trip: TripIndex, now: i64) -> TripPayload {
-    let timetable = &snapshot.network.timetable;
-    let mut payload = timetable.trip_panel(trip, &snapshot.live_trips, now);
-    let stops: Vec<StopIndex> = timetable
-        .stop_times(trip)
-        .iter()
-        .map(|stop_time| stop_time.stop())
-        .collect();
-    payload.alerts = snapshot
-        .alerts
-        .matching(Some(trip), Some(timetable.trip_route_id(trip)), &stops);
-    payload
 }
 
 async fn serve_shape_batch(
@@ -1395,40 +1072,6 @@ async fn serve_shape_batch(
     Ok(())
 }
 
-async fn read_bounded_line(
-    reader: &mut BufReader<RecvStream>,
-    max_bytes: usize,
-) -> anyhow::Result<Option<String>> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(String::from_utf8(buf)?));
-        }
-        if let Some(newline) = available.iter().position(|&b| b == b'\n') {
-            let take = newline;
-            if buf.len() + take > max_bytes {
-                anyhow::bail!("control line exceeds limit");
-            }
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(newline + 1);
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            return Ok(Some(String::from_utf8(buf)?));
-        }
-        if buf.len() + available.len() > max_bytes {
-            anyhow::bail!("control line exceeds limit");
-        }
-        let len = available.len();
-        buf.extend_from_slice(available);
-        reader.consume(len);
-    }
-}
-
 async fn send_changed_alerts(
     stream: &mut SendStream,
     sent: &mut Arc<Alerts>,
@@ -1472,7 +1115,8 @@ impl OverviewRound {
         }
         tokio::time::timeout(STREAM_IO_TIMEOUT, async {
             let mut send = connection.open_uni().await?.await?;
-            send.write_all(vehicles_json_line(&self.infos).as_bytes()).await?;
+            send.write_all(vehicles_json_line(&self.infos).as_bytes())
+                .await?;
             send.write_all(&self.records).await?;
             send.finish().await?;
             anyhow::Ok(())
@@ -1513,26 +1157,6 @@ fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Resul
     Ok(())
 }
 
-fn pack(kind: u8, records: impl Iterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
-    let mut datagrams = Vec::new();
-    let mut current = vec![kind];
-    for record in records {
-        if current.len() + record.len() > MAX_DATAGRAM_BYTES {
-            datagrams.push(std::mem::replace(&mut current, vec![kind]));
-        }
-        current.extend(record);
-    }
-    if current.len() > 1 {
-        datagrams.push(current);
-    }
-    datagrams
-}
-
-fn tile_of(zoom: u8, lon: f64, lat: f64) -> String {
-    let (x, y) = tiles::tile_of(zoom, lon, lat);
-    format!("{zoom}/{x}/{y}")
-}
-
 fn meters_between(a: [f64; 2], b: [f64; 2]) -> f64 {
     ((a[0] - b[0]) * b[1].to_radians().cos()).hypot(a[1] - b[1]) * METERS_PER_DEGREE
 }
@@ -1540,6 +1164,7 @@ fn meters_between(a: [f64; 2], b: [f64; 2]) -> f64 {
 pub async fn run(
     mut network: watch::Receiver<Arc<Network>>,
     mut inputs: mpsc::UnboundedReceiver<Input>,
+    unmatched: mpsc::UnboundedSender<String>,
 ) {
     let initial_network = network.borrow_and_update().clone();
     let initial_panel = Arc::new(PanelSnapshot {
@@ -1570,22 +1195,25 @@ pub async fn run(
         panel_snapshot: initial_panel,
         tick: 0,
         sender: broadcast::channel(QUEUED_TICKS).0,
+        unmatched,
+        unmatched_cities: HashSet::new(),
     };
     let mut interval = tokio::time::interval(TICK_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut network_open = true;
     loop {
+        // Fair select (not biased) guarantees 100ms ticks cannot be starved by input bursts.
         tokio::select! {
-            biased;
             changed = network.changed(), if network_open => match changed {
                 Ok(()) => {
                     let next = network.borrow_and_update().clone();
-                    if !Arc::ptr_eq(&live.network, &next) {
+                    if next.generation != live.network.generation {
                         live.reset(next);
                     }
                 }
                 Err(_) => network_open = false,
             },
+            _ = interval.tick() => live.advance(),
             input = inputs.recv() => match input {
                 None => break,
                 Some(Input::Vehicle(vehicle)) => live.see(vehicle),
@@ -1610,11 +1238,6 @@ pub async fn run(
                         live.see(vehicle);
                     }
                 }
-                Some(Input::Reset(next)) => {
-                    if !Arc::ptr_eq(&live.network, &next) {
-                        live.reset(next);
-                    }
-                }
                 Some(Input::Join(reply)) => {
                     let _ = reply.send(live.join());
                 }
@@ -1622,7 +1245,6 @@ pub async fn run(
                     let _ = reply.send(live.snapshot(&ids, &tiles));
                 }
             },
-            _ = interval.tick() => live.advance(),
         }
     }
 }
@@ -1637,7 +1259,7 @@ async fn snapshot(
     inputs: &mpsc::UnboundedSender<Input>,
     ids: Vec<String>,
     tiles: Vec<String>,
-) -> anyhow::Result<(Vec<Vec<u8>>, Vec<(u32, VehicleMeta)>)> {
+) -> anyhow::Result<SnapshotPayload> {
     let (reply, snapshot) = oneshot::channel();
     inputs.send(Input::Snapshot { ids, tiles, reply })?;
     Ok(snapshot.await?)
@@ -1652,6 +1274,8 @@ pub async fn serve(
         .await
         .map_err(|_| anyhow::anyhow!("control stream accept timed out"))??;
     let mut requests = BufReader::new(requests);
+    let mut line_buf = Vec::new();
+    let mut wanted_limiter = RateLimiter::new(WANTED_RATE_BURST, WANTED_RATE_PER_SEC);
     let shape_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_SHAPE_STREAMS));
     let Joined {
         mut ticks,
@@ -1682,10 +1306,14 @@ pub async fn serve(
                     let _ = serve_shape_batch(send, recv, net).await;
                 });
             }
-            request = read_bounded_line(&mut requests, MAX_WANTED_LINE_BYTES) => {
+            request = read_bounded_line(&mut requests, &mut line_buf, MAX_WANTED_LINE_BYTES) => {
                 let Some(request) = request? else {
                     return Ok(());
                 };
+                if !wanted_limiter.allow(Instant::now()) {
+                    tokio::time::sleep(wanted_limiter.wait_duration()).await;
+                    let _ = wanted_limiter.allow(Instant::now());
+                }
                 let mut request: Wanted = serde_json::from_str(&request)?;
                 request.validate()?;
                 let panel_changed = request.panel != wanted.panel;
@@ -1782,7 +1410,9 @@ pub async fn serve(
                             if let Some(records) = joined.regional_overview.get(tile) {
                                 regional.add(records, &joined.vehicle_metas, &mut known_infos);
                             }
-                            if let Some(records) = joined.wide_overview.get(tile) {
+                            if !wanted.overview.contains(WIDE_WILDCARD)
+                                && let Some(records) = joined.wide_overview.get(tile)
+                            {
                                 wide.add(records, &joined.vehicle_metas, &mut known_infos);
                             }
                         }
@@ -1923,7 +1553,7 @@ pub async fn serve(
                 }
 
                 tick_count += 1;
-                if tick_count % FORGET_TICKS == 0 {
+                if tick_count.is_multiple_of(FORGET_TICKS) {
                     known_infos.retain(|number, _| vehicle_metas.contains_key(number));
                 }
             }
@@ -1964,7 +1594,9 @@ mod tests {
 
     fn decoded_numbers(records: &[u8]) -> Vec<u32> {
         records
-            .chunks_exact(OVERVIEW_RECORD_BYTES)
+            .as_chunks::<OVERVIEW_RECORD_BYTES>()
+            .0
+            .iter()
             .map(|chunk| u32::from_le_bytes(chunk[0..4].try_into().unwrap()))
             .collect()
     }
@@ -1992,12 +1624,9 @@ mod tests {
     fn wide_overview_thins_per_cell_and_mode_deterministically() {
         let now = Instant::now();
         let mut vehicles = HashMap::new();
-        // Two buses in the exact same cell in central Helsinki -> lowest number (5) wins.
         vehicles.insert(12, test_vehicle("hsl:12", "bus", 24.941, 60.171, now));
         vehicles.insert(5, test_vehicle("hsl:5", "bus", 24.942, 60.171, now));
-        // A train in the exact same cell -> preserved because thinning is per (cell, mode).
         vehicles.insert(20, test_vehicle("vr:20", "train", 24.941, 60.171, now));
-        // Another bus far away in Oulu -> preserved in its own tile/cell.
         vehicles.insert(30, test_vehicle("oulu:30", "bus", 25.47, 65.01, now));
 
         let wide = build_wide_overview(&vehicles, now);
@@ -2007,91 +1636,5 @@ mod tests {
         helsinki_numbers.sort_unstable();
         assert_eq!(helsinki_numbers, vec![5, 20]);
         assert_eq!(decoded_numbers(&wide[&oulu_tile]), vec![30]);
-    }
-
-    #[test]
-    fn collect_infos_sends_once_and_updates_on_version_bump() {
-        let mut metas = VehicleMetas::new();
-        metas.insert(
-            7,
-            VehicleMeta {
-                version: 1,
-                json: Arc::from("[7,\"v7\"]"),
-            },
-        );
-        let mut record = vec![0u8; OVERVIEW_RECORD_BYTES];
-        record[0..4].copy_from_slice(&7u32.to_le_bytes());
-
-        let mut known = HashMap::new();
-        let mut out = Vec::new();
-        collect_infos(&record, OVERVIEW_RECORD_BYTES, &metas, &mut known, &mut out);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].as_ref(), "[7,\"v7\"]");
-
-        out.clear();
-        collect_infos(&record, OVERVIEW_RECORD_BYTES, &metas, &mut known, &mut out);
-        assert!(out.is_empty());
-
-        metas.get_mut(&7).unwrap().version = 2;
-        metas.get_mut(&7).unwrap().json = Arc::from("[7,\"v7-v2\"]");
-        collect_infos(&record, OVERVIEW_RECORD_BYTES, &metas, &mut known, &mut out);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].as_ref(), "[7,\"v7-v2\"]");
-    }
-
-    #[test]
-    fn panel_watch_key_changes_when_tile_version_bumps() {
-        let mut snap = PanelSnapshot::default();
-        let panel = WantedPanel::Area {
-            lon: 24.94,
-            lat: 60.17,
-            radius: 300.0,
-            modes: vec![Mode::Bus, Mode::Tram],
-        };
-        let k1 = panel_watch_key(&panel, &snap, 1_700_000_000);
-        let k2 = panel_watch_key(&panel, &snap, 1_700_000_005);
-        assert_eq!(k1, k2);
-        let tile = tiles::tile_of(TRIP_TILE_ZOOM, 24.94, 60.17);
-        snap.tile_versions.insert(tile, 42);
-        let k3 = panel_watch_key(&panel, &snap, 1_700_000_005);
-        assert_ne!(k1, k3);
-    }
-
-    #[test]
-    fn wanted_validate_rejects_oversized_and_sanitizes_area() {
-        let mut oversized = Wanted {
-            overview: (0..2000).map(|i| format!("o:{i}")).collect(),
-            ..Wanted::default()
-        };
-        assert!(oversized.validate().is_err());
-
-        let mut valid = Wanted {
-            panel: Some(WantedPanel::Area {
-                lon: 24.94,
-                lat: 60.17,
-                radius: 1_000_000.0,
-                modes: vec![Mode::Bus, Mode::Bus, Mode::Tram],
-            }),
-            ..Wanted::default()
-        };
-        assert!(valid.validate().is_ok());
-        match valid.panel {
-            Some(WantedPanel::Area { radius, modes, .. }) => {
-                assert_eq!(radius, crate::timetable::MAX_AREA_RADIUS_METERS);
-                assert!(modes == vec![Mode::Bus, Mode::Tram]);
-            }
-            _ => panic!("expected Area panel"),
-        }
-
-        let mut bad = Wanted {
-            panel: Some(WantedPanel::Area {
-                lon: f64::NAN,
-                lat: 60.17,
-                radius: 300.0,
-                modes: vec![],
-            }),
-            ..Wanted::default()
-        };
-        assert!(bad.validate().is_err());
     }
 }

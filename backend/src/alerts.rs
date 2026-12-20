@@ -1,6 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
@@ -9,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::live::Input;
-use crate::realtime::FeedMessage;
+use crate::realtime::{FeedMessage, TripDescriptor};
 use crate::timetable::{StopIndex, Timetable, TripIndex};
 use crate::trains::{parse_time, station_code};
+
+static NEXT_ALERTS_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub const EVERY: Duration = Duration::from_secs(60);
 const TRAIN_NOTICES_URL: &str = "https://rata.digitraffic.fi/api/v1/passenger-information/active";
@@ -87,6 +90,8 @@ struct EntitySelector {
     route_id: Option<String>,
     #[prost(int32, optional, tag = "3")]
     route_type: Option<i32>,
+    #[prost(message, optional, tag = "4")]
+    trip: Option<TripDescriptor>,
     #[prost(string, optional, tag = "5")]
     stop_id: Option<String>,
 }
@@ -115,6 +120,7 @@ pub struct FeedAlert {
     is_everything: bool,
     route_ids: Vec<String>,
     stop_ids: Vec<String>,
+    trips: Vec<TripDescriptor>,
     stations: Vec<String>,
     train: Option<(String, u32)>,
 }
@@ -157,14 +163,22 @@ pub async fn poll_train_notices(client: reqwest::Client, inputs: mpsc::Unbounded
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
+        if inputs.is_closed() {
+            return;
+        }
         match fetch_train_notices(&client).await {
             Ok(notices) => {
-                let _ = inputs.send(Input::Alerts {
-                    city: "digitraffic",
-                    alerts: train_notices(notices, Utc::now()),
-                });
+                if inputs
+                    .send(Input::Alerts {
+                        city: "digitraffic",
+                        alerts: train_notices(notices, Utc::now()),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
             }
-            Err(error) => eprintln!("{TRAIN_NOTICES_URL}: {error}"),
+            Err(error) => crate::log_warn!("alerts", "{TRAIN_NOTICES_URL}: {error}"),
         }
     }
 }
@@ -204,11 +218,25 @@ fn train_notices(notices: Vec<Notice>, now: DateTime<Utc>) -> Vec<FeedAlert> {
                 is_everything: false,
                 route_ids: Vec::new(),
                 stop_ids: Vec::new(),
+                trips: Vec::new(),
                 stations: notice.stations,
                 train: notice.train_departure_date.zip(notice.train_number),
             })
         })
         .collect()
+}
+
+fn helsinki_local_timestamp(day: NaiveDate, time: NaiveTime) -> Option<i64> {
+    let naive = day.and_time(time);
+    if let Some(dt) = Helsinki.from_local_datetime(&naive).earliest() {
+        return Some(dt.timestamp());
+    }
+    // During spring-forward DST gap (e.g. 03:00-03:59), snap forward to the next valid local instant.
+    let shifted = naive + TimeDelta::hours(1);
+    Helsinki
+        .from_local_datetime(&shifted)
+        .earliest()
+        .map(|dt| dt.timestamp())
 }
 
 fn shown_periods(notice: &Notice, today: NaiveDate) -> Option<Vec<(i64, Option<i64>)>> {
@@ -223,7 +251,11 @@ fn shown_periods(notice: &Notice, today: NaiveDate) -> Option<Vec<(i64, Option<i
         return Some(vec![(start, Some(end))]);
     };
     let start = parse_time(rules.start_date_time.as_deref()?)?;
-    let end = parse_time(rules.end_date_time.as_deref()?)?;
+    let end = rules
+        .end_date_time
+        .as_deref()
+        .and_then(parse_time)
+        .or_else(|| parse_time(&notice.end_validity))?;
     let clock = |text: &Option<String>| NaiveTime::parse_from_str(text.as_deref()?, "%H:%M").ok();
     let (Some(from), Some(to)) = (clock(&rules.start_time), clock(&rules.end_time)) else {
         return Some(vec![(start, Some(end))]);
@@ -235,14 +267,24 @@ fn shown_periods(notice: &Notice, today: NaiveDate) -> Option<Vec<(i64, Option<i
             if !rules.week_days.is_empty() && !rules.week_days.iter().any(|name| name == week_day) {
                 return None;
             }
-            let open = Helsinki.from_local_datetime(&day.and_time(from)).earliest()?.timestamp();
+            let open = helsinki_local_timestamp(day, from)?;
             let close_day = if to <= from { day.succ_opt()? } else { day };
-            let close = Helsinki.from_local_datetime(&close_day.and_time(to)).earliest()?.timestamp();
+            let close = helsinki_local_timestamp(close_day, to)?;
             let (open, close) = (open.max(start), close.min(end));
             (open < close).then_some((open, Some(close)))
         })
         .collect();
     (!periods.is_empty()).then_some(periods)
+}
+
+fn sanitize_url(url: String) -> Option<String> {
+    let trimmed = url.trim();
+    let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 pub fn to_input(city: &'static str, feed: FeedMessage) -> Input {
@@ -255,22 +297,28 @@ pub fn to_input(city: &'static str, feed: FeedMessage) -> Input {
             let text = pick(alert.description_text.as_ref()).filter(|text| *text != title);
             let mut route_ids = Vec::new();
             let mut stop_ids = Vec::new();
+            let mut trips = Vec::new();
             let mut is_everything = false;
             for selector in alert.informed_entity {
+                let has_trip = selector.trip.is_some();
                 if let Some(route_id) = &selector.route_id {
                     route_ids.push(format!("{city}:{route_id}"));
                 }
                 if let Some(stop_id) = &selector.stop_id {
                     stop_ids.push(format!("{city}:{stop_id}"));
                 }
+                if let Some(trip) = selector.trip {
+                    trips.push(trip);
+                }
                 if selector.route_id.is_none()
                     && selector.stop_id.is_none()
+                    && !has_trip
                     && (selector.agency_id.is_some() || selector.route_type.is_some())
                 {
                     is_everything = true;
                 }
             }
-            let url = pick(alert.url.as_ref());
+            let url = pick(alert.url.as_ref()).and_then(sanitize_url);
             let periods: Vec<(i64, Option<i64>)> = alert
                 .active_period
                 .iter()
@@ -290,6 +338,7 @@ pub fn to_input(city: &'static str, feed: FeedMessage) -> Input {
                 is_everything,
                 &route_ids,
                 &stop_ids,
+                trips.len(),
             )
                 .hash(&mut hasher);
             Some(FeedAlert {
@@ -301,6 +350,7 @@ pub fn to_input(city: &'static str, feed: FeedMessage) -> Input {
                 is_everything,
                 route_ids,
                 stop_ids,
+                trips,
                 stations: Vec::new(),
                 train: None,
             })
@@ -353,7 +403,7 @@ struct Alert {
     is_active: bool,
     route_ids: HashSet<String>,
     stops: HashSet<StopIndex>,
-    trip: Option<TripIndex>,
+    trips: HashSet<TripIndex>,
 }
 
 fn bounds_of(positions: impl Iterator<Item = [f64; 2]>) -> Option<[f64; 4]> {
@@ -371,6 +421,7 @@ fn is_active_at(periods: &[(i64, Option<i64>)], now: i64) -> bool {
 }
 
 pub struct Alerts {
+    pub generation: u64,
     list: Vec<Alert>,
     pub line: String,
 }
@@ -408,30 +459,42 @@ impl Alerts {
                 .iter()
                 .filter(|id| id.starts_with(&prefix))
                 .count();
-            let city_bounds = bounds_of(
-                timetable
-                    .stops
-                    .iter()
-                    .filter(|stop| stop.id.starts_with(&prefix))
-                    .map(|stop| [stop.lon, stop.lat]),
-            );
+            let city_bounds = bounds_of(timetable.city_stop_positions(&prefix));
             let Some(city_bounds) = city_bounds else {
                 continue;
             };
             for alert in alerts {
-                let trip = match &alert.train {
-                    Some((date, number)) => match timetable.find_train(date, *number) {
-                        Some(trip) => Some(trip),
+                let mut trips = HashSet::new();
+                if let Some((date, number)) = &alert.train {
+                    match timetable.find_train(date, *number) {
+                        Some(trip) => {
+                            trips.insert(trip);
+                        }
                         None => continue,
-                    },
-                    None => None,
-                };
+                    }
+                }
+                for descriptor in &alert.trips {
+                    if let Some(trip) = timetable.find(city, descriptor, now) {
+                        trips.insert(trip);
+                    }
+                }
+                if !alert.trips.is_empty() && trips.is_empty() && alert.route_ids.is_empty() && alert.stop_ids.is_empty() {
+                    continue;
+                }
                 let station_stops: Vec<(StopIndex, [f64; 2])> = alert
                     .stations
                     .iter()
                     .filter_map(|code| stations.get(code.as_str()))
                     .flatten()
                     .copied()
+                    .collect();
+                let direct_stops: Vec<(StopIndex, [f64; 2])> = alert
+                    .stop_ids
+                    .iter()
+                    .filter_map(|id| {
+                        let idx = timetable.stop_index(id)?;
+                        Some((idx, timetable.stop_position(idx)))
+                    })
                     .collect();
                 let route_ids: HashSet<String> = alert
                     .route_ids
@@ -441,6 +504,16 @@ impl Alerts {
                     .collect();
                 let is_citywide = alert.is_everything
                     || (city_route_count > 0 && route_ids.len() == city_route_count);
+                let stop_bounds = if is_citywide || !route_ids.is_empty() {
+                    None
+                } else {
+                    bounds_of(
+                        station_stops
+                            .iter()
+                            .chain(direct_stops.iter())
+                            .map(|&(_, position)| position),
+                    )
+                };
                 list.push(Alert {
                     payload: AlertPayload {
                         id: alert.id.clone(),
@@ -449,18 +522,16 @@ impl Alerts {
                         url: alert.url.clone(),
                     },
                     periods: alert.periods.clone(),
-                    bounds: bounds_of(station_stops.iter().map(|&(_, position)| position))
-                        .unwrap_or(city_bounds),
+                    bounds: stop_bounds.unwrap_or(city_bounds),
                     is_citywide,
                     is_active: is_active_at(&alert.periods, now),
                     route_ids,
-                    stops: alert
-                        .stop_ids
+                    stops: direct_stops
                         .iter()
-                        .filter_map(|id| timetable.stop_index(id))
-                        .chain(station_stops.iter().map(|&(index, _)| index))
+                        .chain(station_stops.iter())
+                        .map(|&(index, _)| index)
                         .collect(),
-                    trip,
+                    trips,
                 });
             }
         }
@@ -470,7 +541,7 @@ impl Alerts {
     fn from_list(list: Vec<Alert>) -> Alerts {
         let listed: Vec<ListedAlert> = list
             .iter()
-            .filter(|alert| alert.is_active && alert.trip.is_none())
+            .filter(|alert| alert.is_active && alert.trips.is_empty())
             .map(|alert| ListedAlert {
                 payload: &alert.payload,
                 bounds: alert.bounds,
@@ -480,7 +551,11 @@ impl Alerts {
             "{{\"alerts\":{}}}\n",
             serde_json::to_string(&listed).unwrap()
         );
-        Alerts { list, line }
+        Alerts {
+            generation: NEXT_ALERTS_GENERATION.fetch_add(1, Ordering::Relaxed),
+            list,
+            line,
+        }
     }
 
     pub fn is_outdated(&self, now: i64) -> bool {
@@ -495,18 +570,18 @@ impl Alerts {
         route_id: Option<&str>,
         stops: &[StopIndex],
     ) -> Vec<AlertPayload> {
-        let mut titles = HashSet::new();
+        let mut seen = HashSet::new();
         self.list
             .iter()
             .filter(|alert| alert.is_active && !alert.is_citywide)
-            .filter(|alert| match alert.trip {
-                Some(alert_trip) => trip == Some(alert_trip),
-                None => {
-                    route_id.is_some_and(|id| alert.route_ids.contains(id))
-                        || stops.iter().any(|stop| alert.stops.contains(stop))
+            .filter(|alert| {
+                if !alert.trips.is_empty() {
+                    return trip.is_some_and(|t| alert.trips.contains(&t));
                 }
+                route_id.is_some_and(|id| alert.route_ids.contains(id))
+                    || stops.iter().any(|stop| alert.stops.contains(stop))
             })
-            .filter(|alert| titles.insert(&alert.payload.title))
+            .filter(|alert| seen.insert((&alert.payload.title, alert.payload.text.as_deref())))
             .map(|alert| alert.payload.clone())
             .collect()
     }
@@ -514,7 +589,7 @@ impl Alerts {
     pub fn has_trip_alert(&self, trip: TripIndex) -> bool {
         self.list
             .iter()
-            .any(|alert| alert.is_active && alert.trip == Some(trip))
+            .any(|alert| alert.is_active && alert.trips.contains(&trip))
     }
 }
 
@@ -590,5 +665,28 @@ mod tests {
             alerts[0].periods,
             vec![(at("2026-10-24T20:00:00Z"), Some(at("2026-10-25T03:00:00Z")))]
         );
+    }
+
+    #[test]
+    fn sanitizes_alert_urls_to_http_and_https_only() {
+        assert_eq!(
+            sanitize_url("https://hsl.fi/alert".into()),
+            Some("https://hsl.fi/alert".into())
+        );
+        assert_eq!(
+            sanitize_url("HTTP://example.com/a".into()),
+            Some("HTTP://example.com/a".into())
+        );
+        assert_eq!(sanitize_url("javascript:alert(1)".into()), None);
+        assert_eq!(sanitize_url("data:text/html,<script>".into()), None);
+        assert_eq!(sanitize_url("".into()), None);
+    }
+
+    #[test]
+    fn handles_spring_forward_dst_gap_without_dropping_notice() {
+        // 2026-03-29 in Helsinki skips 03:00..04:00 (clocks jump 03:00 -> 04:00 EEST).
+        let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        let time = NaiveTime::from_hms_opt(3, 30, 0).unwrap();
+        assert!(helsinki_local_timestamp(day, time).is_some());
     }
 }

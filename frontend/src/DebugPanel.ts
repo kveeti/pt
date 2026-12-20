@@ -24,29 +24,26 @@ const formatDuration = (seconds: number) => {
 const FPS_WINDOW_MS = 5000
 const FPS_AVG_WINDOW_MS = 500
 const FPS_READOUT_MS = 120
-const FPS_MIN_CEILING = 65
+const FPS_RING_SIZE = 1024
+const FPS_RING_MASK = FPS_RING_SIZE - 1
 
-const FpsGraph = Mount.make(
-  "FpsGraph",
+const FpsReadout = Mount.make(
+  "FpsReadout",
   { args: { resetCount: Schema.Number } },
   (host: HTMLElement, args, changes) =>
     Effect.gen(function*() {
-      const canvas = host.querySelector<HTMLCanvasElement>(".debug-fps-canvas")
       const readout = host.querySelector<HTMLElement>(".debug-fps-readout")
-      const ctx = canvas?.getContext("2d") ?? null
-      if (canvas === null || ctx === null) return Component.noop
+      if (readout === null) return Component.noop
 
-      const darkScheme = matchMedia("(prefers-color-scheme: dark)")
-      let samples: Array<{ readonly time: number; readonly dt: number; readonly fps: number }> = []
+      const sampleTime = new Float64Array(FPS_RING_SIZE)
+      const sampleDt = new Float32Array(FPS_RING_SIZE)
+      const sampleFps = new Float32Array(FPS_RING_SIZE)
       let head = 0
-      let ceiling = FPS_MIN_CEILING
+      let tail = 0
       let previous = 0
       let wasHidden = false
       let lastReadout = 0
       let resetCount = args.resetCount
-      let cachedGradKey = ""
-      let cachedStrokeGrad: CanvasGradient | null = null
-      let cachedFillGrad: CanvasGradient | null = null
 
       const onVisibility = () => {
         if (document.hidden) wasHidden = true
@@ -60,18 +57,17 @@ const FpsGraph = Mount.make(
         Effect.sync(() => {
           if (latest.resetCount !== resetCount) {
             resetCount = latest.resetCount
-            samples = []
             head = 0
-            ceiling = FPS_MIN_CEILING
+            tail = 0
             previous = 0
             lastReadout = 0
-            if (readout !== null) readout.textContent = "—"
+            readout.textContent = "—"
           }
         })
       ).pipe(Effect.forkScoped)
 
       let frame = 0
-      const draw = () => {
+      const tick = () => {
         const now = performance.now()
         if (wasHidden) {
           wasHidden = false
@@ -80,143 +76,48 @@ const FpsGraph = Mount.make(
           const dt = now - previous
           previous = now
           if (dt > 0) {
-            samples.push({ time: now, dt, fps: 1000 / dt })
+            const idx = tail & FPS_RING_MASK
+            sampleTime[idx] = now
+            sampleDt[idx] = dt
+            sampleFps[idx] = 1000 / dt
+            tail++
+            if (tail - head > FPS_RING_SIZE) head = tail - FPS_RING_SIZE
           }
         } else {
           previous = now
         }
 
-        const cutoff = now - FPS_WINDOW_MS - 100
-        while (head < samples.length && samples[head]!.time < cutoff) head++
-        if (head > 64 && head * 2 >= samples.length) {
-          samples = samples.slice(head)
-          head = 0
-        }
-        const activeCount = samples.length - head
-
-        const dpr = Math.min(window.devicePixelRatio || 1, 2)
-        const cssWidth = canvas.clientWidth
-        const cssHeight = canvas.clientHeight
-        if (cssWidth > 0 && cssHeight > 0) {
-          const targetW = Math.round(cssWidth * dpr)
-          const targetH = Math.round(cssHeight * dpr)
-          if (canvas.width !== targetW || canvas.height !== targetH) {
-            canvas.width = targetW
-            canvas.height = targetH
-          }
-
-          let maxInWindow = 0
+        if (now - lastReadout >= FPS_READOUT_MS) {
+          const cutoff = now - FPS_WINDOW_MS - 100
+          while (head < tail && sampleTime[head & FPS_RING_MASK]! < cutoff) head++
           let minInWindow = Infinity
           let peakDt = 0
           let recentCount = 0
           let recentDt = 0
           const avgCutoff = now - FPS_AVG_WINDOW_MS
-          for (let i = head; i < samples.length; i++) {
-            const sample = samples[i]!
-            if (sample.fps > maxInWindow) maxInWindow = sample.fps
-            if (sample.fps < minInWindow) minInWindow = sample.fps
-            if (sample.dt > peakDt) peakDt = sample.dt
-            if (sample.time >= avgCutoff) {
+          for (let i = head; i < tail; i++) {
+            const idx = i & FPS_RING_MASK
+            const fps = sampleFps[idx]!
+            const dt = sampleDt[idx]!
+            if (fps < minInWindow) minInWindow = fps
+            if (dt > peakDt) peakDt = dt
+            if (sampleTime[idx]! >= avgCutoff) {
               recentCount++
-              recentDt += sample.dt
+              recentDt += dt
             }
           }
-          const avgFps = recentDt > 0 ? (recentCount * 1000) / recentDt : 0
-          const targetCeiling = Math.max(FPS_MIN_CEILING, Math.min(300, maxInWindow) * 1.1)
-          const stepDt = activeCount > 0 ? Math.min(samples[samples.length - 1]!.dt, 100) : 16
-          ceiling += (targetCeiling - ceiling) * (1 - Math.exp(-stepDt / 250))
-
-          if (readout !== null && now - lastReadout >= FPS_READOUT_MS && recentCount > 0) {
+          if (recentCount > 0) {
             lastReadout = now
+            const avgFps = recentDt > 0 ? (recentCount * 1000) / recentDt : 0
             readout.textContent =
               `${String(Math.round(avgFps)).padStart(3)} fps  min ${String(Math.round(minInWindow)).padEnd(3)}  max ${`${Math.round(peakDt)}ms`.padEnd(5)}`
           }
-
-          ctx.save()
-          ctx.scale(dpr, dpr)
-          ctx.clearRect(0, 0, cssWidth, cssHeight)
-
-          const padTop = 3
-          const padBottom = 2
-          const plotH = cssHeight - padTop - padBottom
-          const yOf = (fps: number) => padTop + plotH * (1 - Math.min(1, Math.max(0, fps / ceiling)))
-
-          const isDark = darkScheme.matches
-          ctx.strokeStyle = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.1)"
-          ctx.lineWidth = 1
-          ctx.setLineDash([3, 3])
-          for (const ref of [60, 30]) {
-            if (ref > ceiling) continue
-            const y = Math.round(yOf(ref)) + 0.5
-            ctx.beginPath()
-            ctx.moveTo(0, y)
-            ctx.lineTo(cssWidth, y)
-            ctx.stroke()
-          }
-          ctx.setLineDash([])
-
-          if (activeCount >= 2) {
-            const xOf = (time: number) => cssWidth * (1 - (now - time) / FPS_WINDOW_MS)
-            const stopGood = Math.min(1, Math.max(0, yOf(52) / cssHeight))
-            const stopWarn = Math.min(1, Math.max(stopGood, yOf(34) / cssHeight))
-            const stopBad = Math.min(1, Math.max(stopWarn, yOf(24) / cssHeight))
-            const gradKey = `${cssHeight}|${Math.round(stopGood * 100)}|${Math.round(stopWarn * 100)}|${Math.round(stopBad * 100)}`
-            if (gradKey !== cachedGradKey || cachedStrokeGrad === null || cachedFillGrad === null) {
-              cachedGradKey = gradKey
-              const sg = ctx.createLinearGradient(0, 0, 0, cssHeight)
-              sg.addColorStop(0, "#30d158")
-              sg.addColorStop(stopGood, "#30d158")
-              sg.addColorStop(stopWarn, "#ff9f0a")
-              sg.addColorStop(stopBad, "#ff453a")
-              sg.addColorStop(1, "#ff453a")
-              cachedStrokeGrad = sg
-
-              const fg = ctx.createLinearGradient(0, 0, 0, cssHeight)
-              fg.addColorStop(0, "rgba(48, 209, 88, 0.28)")
-              fg.addColorStop(stopGood, "rgba(48, 209, 88, 0.20)")
-              fg.addColorStop(stopWarn, "rgba(255, 159, 10, 0.16)")
-              fg.addColorStop(stopBad, "rgba(255, 69, 58, 0.14)")
-              fg.addColorStop(1, "rgba(255, 69, 58, 0.02)")
-              cachedFillGrad = fg
-            }
-            const strokeGrad = cachedStrokeGrad
-            const fillGrad = cachedFillGrad
-
-            const traceLine = () => {
-              const first = samples[head]!
-              ctx.moveTo(xOf(first.time), yOf(first.fps))
-              for (let index = head + 1; index < samples.length; index++) {
-                const sample = samples[index]!
-                ctx.lineTo(xOf(sample.time), yOf(sample.fps))
-              }
-            }
-
-            ctx.beginPath()
-            traceLine()
-            const lastX = xOf(samples[samples.length - 1]!.time)
-            const firstX = xOf(samples[0]!.time)
-            ctx.lineTo(lastX, cssHeight)
-            ctx.lineTo(firstX, cssHeight)
-            ctx.closePath()
-            ctx.fillStyle = fillGrad
-            ctx.fill()
-
-            ctx.beginPath()
-            traceLine()
-            ctx.strokeStyle = strokeGrad
-            ctx.lineWidth = 1.5
-            ctx.lineJoin = "round"
-            ctx.lineCap = "round"
-            ctx.stroke()
-          }
-
-          ctx.restore()
         }
 
-        frame = requestAnimationFrame(draw)
+        frame = requestAnimationFrame(tick)
       }
 
-      frame = requestAnimationFrame(draw)
+      frame = requestAnimationFrame(tick)
       yield* Effect.addFinalizer(() => Effect.sync(() => cancelAnimationFrame(frame)))
       return Component.noop
     })
@@ -275,10 +176,9 @@ export const Debug = <M>(
       .on("click", options.onToggle)
       .children(h.svg.attrs(ICON_ATTRS).children(h.polyline.attr("points", "22 12 18 12 15 21 9 3 6 12 2 12"))),
     options.isOpen && h.div.class("debug-readouts").children(
-      options.isShowingStatus && h.div.class("debug-status").onMount(FpsGraph({ resetCount: options.resetCount })).children(
+      options.isShowingStatus && h.div.class("debug-status").onMount(FpsReadout({ resetCount: options.resetCount })).children(
         h.span.class(stats?.connection === "connected" ? "debug-dot is-connected" : "debug-dot"),
         h.span.class("debug-fps-readout").children("—"),
-        h.canvas.class("debug-fps-canvas"),
         stats !== null && h.span.class("debug-position").children(`z${stats.zoom.toFixed(1)} · ${stats.lat.toFixed(3)}, ${stats.lon.toFixed(3)}`),
         stats !== null && stats.slowFrames.length > 0 && h.div.class("debug-slow").children(
           ...stats.slowFrames.map((slow) =>

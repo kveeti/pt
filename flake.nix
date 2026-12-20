@@ -24,7 +24,7 @@
             pnpmDeps = pkgs.fetchPnpmDeps {
               inherit (finalAttrs) pname version src;
               fetcherVersion = 5;
-              hash = "sha256-qO7OP3byqU/9qFxkYgyhYMUOlBqXZjNoX64ovFbJ+5A=";
+              hash = "sha256-eUAcXHp63HhHJ4CJ9q4KCcB9zXyaVNx8wAWpAT621FI=";
             };
 
             nativeBuildInputs = [
@@ -51,8 +51,9 @@
             version = "0.0.1";
             src = ./backend;
             cargoLock.lockFile = ./backend/Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.aws-lc ];
+            preCheck = ''
+              export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            '';
           };
         in
         {

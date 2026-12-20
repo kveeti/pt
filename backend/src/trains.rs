@@ -129,6 +129,9 @@ pub fn to_vehicle(network: &Network, location: TrainLocation) -> Option<Vehicle>
 pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSender<Input>) {
     let mut attempt = 0u32;
     loop {
+        if inputs.is_closed() {
+            return;
+        }
         if attempt > 0 {
             let wait = match attempt {
                 1 => 2,
@@ -150,19 +153,32 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
                         )
                     })
                     .collect();
-                eprintln!("digitraffic-trains: loaded {} live trains", passenger.len());
-                let _ = inputs.send(Input::TrainSnapshot(passenger));
-                if let Ok(locations) = fetch_train_locations(&client).await {
-                    eprintln!("digitraffic-trains: loaded {} train locations", locations.len());
-                    for location in locations {
-                        let _ = inputs.send(Input::TrainLocation(location));
+                crate::log_info!("digitraffic-trains", "loaded {} live trains", passenger.len());
+                if inputs.send(Input::TrainSnapshot(passenger)).is_err() {
+                    return;
+                }
+                match fetch_train_locations(&client).await {
+                    Ok(locations) => {
+                        crate::log_info!(
+                            "digitraffic-trains",
+                            "loaded {} train locations",
+                            locations.len()
+                        );
+                        for location in locations {
+                            if inputs.send(Input::TrainLocation(location)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        crate::log_warn!("digitraffic-trains", "locations snapshot: {error}");
                     }
                 }
                 return;
             }
             Err(error) => {
                 attempt = attempt.saturating_add(1);
-                eprintln!("digitraffic-trains snapshot: {error}");
+                crate::log_warn!("digitraffic-trains", "snapshot: {error}");
             }
         }
     }

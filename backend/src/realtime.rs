@@ -146,19 +146,35 @@ pub async fn poll(
     client: reqwest::Client,
     inputs: mpsc::UnboundedSender<Input>,
 ) {
-    let mut interval = tokio::time::interval(every);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut etag = None;
+    let mut failures = 0u32;
 
     loop {
-        interval.tick().await;
-        match fetch(&client, url, login.as_ref(), &mut etag).await {
-            Ok(Some(feed)) => {
-                let _ = inputs.send(to_input(city, feed));
-            }
-            Ok(None) => {}
-            Err(error) => eprintln!("{url}: {error}"),
+        if inputs.is_closed() {
+            return;
         }
+        let wait = match fetch(&client, url, login.as_ref(), &mut etag).await {
+            Ok(Some(feed)) => {
+                failures = 0;
+                if inputs.send(to_input(city, feed)).is_err() {
+                    return;
+                }
+                every
+            }
+            Ok(None) => {
+                failures = 0;
+                every
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                let backoff = every
+                    .saturating_mul(1u32 << failures.min(4))
+                    .min(Duration::from_secs(60));
+                crate::log_warn!("realtime", "{url}: {error} (retry in {backoff:?})");
+                backoff
+            }
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -262,10 +278,19 @@ pub fn match_trip(
                         .map(i64::from)
                         .or(event.time.map(|time| time - scheduled))
                 };
-                let arrival = event_delay(&stop_update.arrival, stop_time.arrival());
-                let departure = event_delay(&stop_update.departure, stop_time.departure());
-                let arrival = arrival.or(departure).or(delay);
-                let departure = departure.or(arrival);
+                let raw_arrival = event_delay(&stop_update.arrival, stop_time.arrival());
+                let raw_departure = event_delay(&stop_update.departure, stop_time.departure());
+                let arrival = raw_arrival.or(raw_departure).or(delay);
+                let departure = match (raw_departure, arrival) {
+                    (Some(dep), _) => Some(dep),
+                    (None, Some(arr)) if stop_time.is_timepoint => {
+                        let predicted_arr = stop_time.arrival() + arr;
+                        let clamped_dep = predicted_arr.max(stop_time.departure());
+                        Some(clamped_dep - stop_time.departure())
+                    }
+                    (None, Some(arr)) => Some(arr),
+                    (None, None) => None,
+                };
                 stops[position] = arrival
                     .zip(departure)
                     .map(|(arrival, departure)| delayed(stop_time, arrival, departure));

@@ -11,11 +11,12 @@ chrono-tz = "0.10.4"
 csv = "1.4.0"
 flate2 = "1.1.11"
 prost = "0.14.6"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip"] }
-rumqttc = "0.25.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "gzip"] }
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util", "signal"] }
 tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
 wtransport = "0.7.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

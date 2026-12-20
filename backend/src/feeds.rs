@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
-use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
+use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, Transport};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use tokio::sync::mpsc;
@@ -252,34 +252,44 @@ pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
 pub async fn follow(
     name: &str,
     host: &str,
+    use_tls: bool,
     topics: &'static [&'static str],
     max_packet_size: usize,
     parse: fn(&str, &[u8]) -> Option<Input>,
     inputs: mpsc::UnboundedSender<Input>,
 ) {
     let random = RandomState::new().hash_one(name) & 0xffffff;
-    let mut options = MqttOptions::new(format!("{CLIENT_NAME}-{random:06x}"), host, 1883);
+    let port = if use_tls { 8883 } else { 1883 };
+    let mut options = MqttOptions::new(format!("{CLIENT_NAME}-{random:06x}"), host, port);
+    if use_tls {
+        options.set_transport(Transport::tls_with_default_config());
+    }
     options.set_keep_alive(Duration::from_secs(30));
     options.set_max_packet_size(max_packet_size, max_packet_size);
     let (client, mut event_loop) = AsyncClient::new(options, 100);
     let mut failures = 0;
 
     loop {
+        if inputs.is_closed() {
+            return;
+        }
         match event_loop.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                eprintln!("{name}: connected");
+                crate::log_info!(name, "connected");
                 failures = 0;
                 for &topic in topics {
                     if let Err(error) = client.subscribe(topic, QoS::AtMostOnce).await {
-                        eprintln!("{name}: subscribe {topic} failed: {error}");
+                        crate::log_warn!(name, "subscribe {topic} failed: {error}");
                         let _ = client.disconnect().await;
                         break;
                     }
                 }
             }
             Ok(Event::Incoming(Packet::Publish(publish))) => {
-                if let Some(input) = parse(&publish.topic, &publish.payload) {
-                    let _ = inputs.send(input);
+                if let Some(input) = parse(&publish.topic, &publish.payload)
+                    && inputs.send(input).is_err()
+                {
+                    return;
                 }
             }
             Ok(_) => {}
@@ -290,7 +300,7 @@ pub async fn follow(
                     3 => 5,
                     _ => 30,
                 };
-                eprintln!("{name}: {error}, reconnecting in {wait} s");
+                crate::log_warn!(name, "{error}, reconnecting in {wait} s");
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         }

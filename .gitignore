@@ -5,3 +5,5 @@ backend/gtfs/
 result
 .cert/
 dev-dist/
+.env
+.env.*

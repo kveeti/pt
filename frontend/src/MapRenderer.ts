@@ -258,6 +258,8 @@ export interface AtlasEntry {
 const ATLAS_WIDTH = 2048
 const ATLAS_HEIGHT = 2048
 const ATLAS_PAD = 2
+const NAME_FONT = "500 14px system-ui, sans-serif"
+const BADGE_FONT = "600 12px system-ui, sans-serif"
 
 const RECT_VS = `#version 300 es
 precision highp float;
@@ -270,10 +272,10 @@ layout(location = 5) in vec4 a_border;
 
 uniform vec2 u_originDelta;
 uniform vec2 u_centerScreen;
-uniform vec2 u_viewport;
+uniform vec2 u_invViewport;
 uniform vec2 u_rot;
 uniform float u_worldSize;
-uniform float u_dpr;
+uniform float u_invDpr;
 uniform float u_useDepth;
 uniform float u_depthStep;
 
@@ -287,11 +289,11 @@ void main() {
   dw.x -= round(dw.x);
   vec2 d = dw * u_worldSize;
   vec2 screen = u_centerScreen + vec2(d.x * u_rot.x + d.y * u_rot.y, -d.x * u_rot.y + d.y * u_rot.x) + a_offset;
-  float pad = 1.5 / u_dpr;
+  float pad = 1.5 * u_invDpr;
   vec2 halfExt = a_size.xy + vec2(pad);
   vec2 local = a_corner * halfExt;
   vec2 px = screen + local;
-  vec2 ndc = vec2(px.x / u_viewport.x * 2.0 - 1.0, 1.0 - px.y / u_viewport.y * 2.0);
+  vec2 ndc = vec2(px.x * u_invViewport.x - 1.0, 1.0 - px.y * u_invViewport.y);
   float z = u_useDepth > 0.5 ? (0.9 - float(gl_InstanceID) * u_depthStep) : 0.0;
   gl_Position = vec4(ndc, z, 1.0);
   v_local = local;
@@ -308,7 +310,7 @@ in vec4 v_size;
 in vec4 v_fill;
 in vec4 v_border;
 
-uniform float u_dpr;
+uniform float u_invDpr;
 uniform float u_opacity;
 uniform float u_useDepth;
 
@@ -330,7 +332,7 @@ void main() {
     return;
   }
 
-  float aa = 0.65 / u_dpr;
+  float aa = 0.65 * u_invDpr;
   float outer = 1.0 - smoothstep(-aa, aa, dist);
   if (outer <= 0.002) discard;
 
@@ -359,13 +361,14 @@ layout(location = 4) in vec4 a_color;
 
 uniform vec2 u_originDelta;
 uniform vec2 u_centerScreen;
-uniform vec2 u_viewport;
+uniform vec2 u_invViewport;
 uniform vec2 u_rot;
 uniform float u_worldSize;
-uniform float u_dpr;
+uniform float u_invDpr;
+uniform float u_style;
 
 out vec2 v_local;
-out float v_size;
+flat out vec3 v_tri;
 out vec4 v_color;
 
 void main() {
@@ -374,17 +377,30 @@ void main() {
   vec2 d = dw * u_worldSize;
   vec2 screen = u_centerScreen + vec2(d.x * u_rot.x + d.y * u_rot.y, -d.x * u_rot.y + d.y * u_rot.x) + a_offset;
   float size = a_geom.y;
-  float pad = 2.0 / u_dpr;
-  // Triangle sits in x: [-size, +size], y: [-size, 0] (anchor at bottom center, tip pointing up at y = -size)
-  vec2 local = vec2(a_corner.x * (size + pad), (a_corner.y * 0.5 - 0.5) * size + a_corner.y * pad);
+  float pad = 1.5 * u_invDpr;
+  vec2 local;
+  vec2 localFrag;
+  if (u_style > 0.5) {
+    float rad = 0.65;
+    vec2 q = vec2(size * 0.62, max(0.01, size - 2.0 * rad));
+    v_tri = vec3(q, 1.0 / dot(q, q));
+    float w = q.x + rad + 1.0 + pad;
+    vec2 t = a_corner * 0.5 + 0.5;
+    local = vec2(mix(-w, w, t.x), mix(-(size + 1.0 + pad), 1.0 + pad, t.y));
+    localFrag = vec2(local.x, local.y + size - rad);
+  } else {
+    // Triangle sits in x: [-size, +size], y: [-size, 0] (anchor at bottom center, tip pointing up at y = -size)
+    v_tri = vec3(size, size * 0.12, 0.0);
+    local = vec2(a_corner.x * (size + pad), (a_corner.y * 0.5 - 0.5) * size + a_corner.y * pad);
+    localFrag = local;
+  }
   float ca = cos(a_geom.x);
   float sa = sin(a_geom.x);
   vec2 rotated = vec2(local.x * ca - local.y * sa, local.x * sa + local.y * ca);
   vec2 px = screen + rotated;
-  vec2 ndc = vec2(px.x / u_viewport.x * 2.0 - 1.0, 1.0 - px.y / u_viewport.y * 2.0);
+  vec2 ndc = vec2(px.x * u_invViewport.x - 1.0, 1.0 - px.y * u_invViewport.y);
   gl_Position = vec4(ndc, 0.0, 1.0);
-  v_local = local;
-  v_size = size;
+  v_local = localFrag;
   v_color = a_color;
 }
 `
@@ -392,22 +408,42 @@ void main() {
 const ARROW_FS = `#version 300 es
 precision highp float;
 in vec2 v_local;
-in float v_size;
+flat in vec3 v_tri;
 in vec4 v_color;
 
-uniform float u_dpr;
+uniform float u_invDpr;
+uniform float u_style;
+uniform float u_opacity;
 
 out vec4 outColor;
 
 void main() {
-  // Isosceles triangle: base y = 0, x in [-s, s]; tip at (0, -s)
-  float s = v_size;
-  // Signed distances to the 3 edges (negative = inside)
+  float aa = 0.65 * u_invDpr;
+  if (u_style > 0.5) {
+    // Balanced, softly-tipped pointer with 1px white border matching badge ring
+    vec2 q = v_tri.xy;
+    vec2 p = vec2(abs(v_local.x), v_local.y);
+    vec2 a = p - q * clamp(dot(p, q) * v_tri.z, 0.0, 1.0);
+    vec2 b = p - vec2(clamp(p.x, 0.0, q.x), q.y);
+    float d = min(dot(a, a), dot(b, b));
+    float signD = max(p.x * q.y - p.y * q.x, p.y - q.y);
+    float dist = sqrt(d) * sign(signD) - 0.65;
+    float outer = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, dist);
+    if (outer <= 0.002) discard;
+    float fillMask = 1.0 - smoothstep(-aa, aa, dist);
+    vec3 rgb = mix(vec3(1.0), v_color.rgb, fillMask);
+    float alpha = outer * v_color.a * u_opacity;
+    if (alpha <= 0.002) discard;
+    outColor = vec4(rgb * alpha, alpha);
+    return;
+  }
+  // Softly rounded isosceles triangle for stops: base y = 0, x in [-s, s]; tip at (0, -s)
+  float s = v_tri.x;
+  float r = v_tri.y;
   float dBottom = v_local.y;
   float dSide = (abs(v_local.x) - (v_local.y + s)) * 0.70710678;
-  float dist = max(dBottom, dSide);
-  float aa = 0.65 / u_dpr;
-  float alpha = (1.0 - smoothstep(-aa, aa, dist)) * v_color.a;
+  float dist = max(dBottom, dSide + r) - r;
+  float alpha = (1.0 - smoothstep(-aa, aa, dist)) * v_color.a * u_opacity;
   if (alpha <= 0.002) discard;
   outColor = vec4(v_color.rgb * alpha, alpha);
 }
@@ -424,7 +460,7 @@ layout(location = 5) in vec4 a_color;
 
 uniform vec2 u_originDelta;
 uniform vec2 u_centerScreen;
-uniform vec2 u_viewport;
+uniform vec2 u_invViewport;
 uniform vec2 u_rot;
 uniform float u_worldSize;
 uniform float u_useDepth;
@@ -439,7 +475,7 @@ void main() {
   vec2 d = dw * u_worldSize;
   vec2 screen = u_centerScreen + vec2(d.x * u_rot.x + d.y * u_rot.y, -d.x * u_rot.y + d.y * u_rot.x) + a_offset;
   vec2 px = screen + a_corner * a_size;
-  vec2 ndc = vec2(px.x / u_viewport.x * 2.0 - 1.0, 1.0 - px.y / u_viewport.y * 2.0);
+  vec2 ndc = vec2(px.x * u_invViewport.x - 1.0, 1.0 - px.y * u_invViewport.y);
   float z = u_useDepth > 0.5 ? (0.9 - float(gl_InstanceID) * u_depthStep - u_depthStep * 0.25) : 0.0;
   gl_Position = vec4(ndc, z, 1.0);
   vec2 t = a_corner * 0.5 + 0.5;
@@ -513,10 +549,10 @@ export class MapRenderer {
   private rectU!: {
     readonly originDelta: WebGLUniformLocation
     readonly centerScreen: WebGLUniformLocation
-    readonly viewport: WebGLUniformLocation
+    readonly invViewport: WebGLUniformLocation
     readonly rot: WebGLUniformLocation
     readonly worldSize: WebGLUniformLocation
-    readonly dpr: WebGLUniformLocation
+    readonly invDpr: WebGLUniformLocation
     readonly opacity: WebGLUniformLocation
     readonly useDepth: WebGLUniformLocation
     readonly depthStep: WebGLUniformLocation
@@ -526,17 +562,19 @@ export class MapRenderer {
   private arrowU!: {
     readonly originDelta: WebGLUniformLocation
     readonly centerScreen: WebGLUniformLocation
-    readonly viewport: WebGLUniformLocation
+    readonly invViewport: WebGLUniformLocation
     readonly rot: WebGLUniformLocation
     readonly worldSize: WebGLUniformLocation
-    readonly dpr: WebGLUniformLocation
+    readonly invDpr: WebGLUniformLocation
+    readonly style: WebGLUniformLocation
+    readonly opacity: WebGLUniformLocation
   }
 
   private textProgram!: WebGLProgram
   private textU!: {
     readonly originDelta: WebGLUniformLocation
     readonly centerScreen: WebGLUniformLocation
-    readonly viewport: WebGLUniformLocation
+    readonly invViewport: WebGLUniformLocation
     readonly rot: WebGLUniformLocation
     readonly worldSize: WebGLUniformLocation
     readonly useDepth: WebGLUniformLocation
@@ -548,6 +586,7 @@ export class MapRenderer {
   private atlasTexture!: WebGLTexture
   private readonly scratchCanvas: HTMLCanvasElement
   private readonly scratchCtx: CanvasRenderingContext2D
+  private lastScratchFont = ""
   private readonly badgeEntries = new Map<string, AtlasEntry>()
   private readonly lightNameEntries = new Map<string, AtlasEntry>()
   private readonly darkNameEntries = new Map<string, AtlasEntry>()
@@ -564,6 +603,15 @@ export class MapRenderer {
   private cssWidth = 0
   private cssHeight = 0
   private currentDpr = 1
+  private invDpr = 1
+  private frameId = 0
+  private activeProgram: WebGLProgram | null = null
+  private depthTestEnabled = false
+  private depthMaskEnabled = true
+  private rectCamFrame = -1
+  private arrowCamFrame = -1
+  private textCamFrame = -1
+  private atlasBound = false
   private contextLost = false
   private readonly onContextLost: (event: Event) => void
   private readonly onContextRestored: () => void
@@ -630,6 +678,13 @@ export class MapRenderer {
     gl.depthFunc(gl.LEQUAL)
     gl.clearColor(0, 0, 0, 0)
     gl.clearDepth(1.0)
+    this.activeProgram = null
+    this.depthTestEnabled = false
+    this.depthMaskEnabled = true
+    this.rectCamFrame = -1
+    this.arrowCamFrame = -1
+    this.textCamFrame = -1
+    this.atlasBound = false
 
     this.quadVbo = gl.createBuffer()!
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo)
@@ -639,10 +694,10 @@ export class MapRenderer {
     this.rectU = {
       originDelta: gl.getUniformLocation(this.rectProgram, "u_originDelta")!,
       centerScreen: gl.getUniformLocation(this.rectProgram, "u_centerScreen")!,
-      viewport: gl.getUniformLocation(this.rectProgram, "u_viewport")!,
+      invViewport: gl.getUniformLocation(this.rectProgram, "u_invViewport")!,
       rot: gl.getUniformLocation(this.rectProgram, "u_rot")!,
       worldSize: gl.getUniformLocation(this.rectProgram, "u_worldSize")!,
-      dpr: gl.getUniformLocation(this.rectProgram, "u_dpr")!,
+      invDpr: gl.getUniformLocation(this.rectProgram, "u_invDpr")!,
       opacity: gl.getUniformLocation(this.rectProgram, "u_opacity")!,
       useDepth: gl.getUniformLocation(this.rectProgram, "u_useDepth")!,
       depthStep: gl.getUniformLocation(this.rectProgram, "u_depthStep")!
@@ -652,17 +707,19 @@ export class MapRenderer {
     this.arrowU = {
       originDelta: gl.getUniformLocation(this.arrowProgram, "u_originDelta")!,
       centerScreen: gl.getUniformLocation(this.arrowProgram, "u_centerScreen")!,
-      viewport: gl.getUniformLocation(this.arrowProgram, "u_viewport")!,
+      invViewport: gl.getUniformLocation(this.arrowProgram, "u_invViewport")!,
       rot: gl.getUniformLocation(this.arrowProgram, "u_rot")!,
       worldSize: gl.getUniformLocation(this.arrowProgram, "u_worldSize")!,
-      dpr: gl.getUniformLocation(this.arrowProgram, "u_dpr")!
+      invDpr: gl.getUniformLocation(this.arrowProgram, "u_invDpr")!,
+      style: gl.getUniformLocation(this.arrowProgram, "u_style")!,
+      opacity: gl.getUniformLocation(this.arrowProgram, "u_opacity")!
     }
 
     this.textProgram = createProgram(gl, TEXT_VS, TEXT_FS)
     this.textU = {
       originDelta: gl.getUniformLocation(this.textProgram, "u_originDelta")!,
       centerScreen: gl.getUniformLocation(this.textProgram, "u_centerScreen")!,
-      viewport: gl.getUniformLocation(this.textProgram, "u_viewport")!,
+      invViewport: gl.getUniformLocation(this.textProgram, "u_invViewport")!,
       rot: gl.getUniformLocation(this.textProgram, "u_rot")!,
       worldSize: gl.getUniformLocation(this.textProgram, "u_worldSize")!,
       useDepth: gl.getUniformLocation(this.textProgram, "u_useDepth")!,
@@ -670,6 +727,10 @@ export class MapRenderer {
       atlas: gl.getUniformLocation(this.textProgram, "u_atlas")!,
       opacity: gl.getUniformLocation(this.textProgram, "u_opacity")!
     }
+
+    gl.useProgram(this.textProgram)
+    gl.uniform1i(this.textU.atlas, 0)
+    this.activeProgram = this.textProgram
 
     this.atlasTexture = gl.createTexture()!
     gl.activeTexture(gl.TEXTURE0)
@@ -679,6 +740,7 @@ export class MapRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ATLAS_WIDTH, ATLAS_HEIGHT, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    this.atlasBound = true
   }
 
   resize(cssWidth: number, cssHeight: number, dpr: number) {
@@ -688,6 +750,7 @@ export class MapRenderer {
     this.cssWidth = cssWidth
     this.cssHeight = cssHeight
     this.currentDpr = cappedDpr
+    this.invDpr = 1 / cappedDpr
     const targetW = Math.max(1, Math.round(cssWidth * cappedDpr))
     const targetH = Math.max(1, Math.round(cssHeight * cappedDpr))
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
@@ -730,20 +793,24 @@ export class MapRenderer {
   }
 
   getLabel(text: string, style: LabelStyle): AtlasEntry {
-    const existing = this.entriesFor(style).get(text)
+    const entries = this.entriesFor(style)
+    const existing = entries.get(text)
     if (existing !== undefined) return existing
 
     const dpr = this.atlasDpr
     const ctx = this.scratchCtx
     const isName = style === "stopNameLight" || style === "stopNameDark"
     const fontSize = isName ? 14 : 12
-    const fontWeight = isName ? 500 : 600
+    const font = isName ? NAME_FONT : BADGE_FONT
     const outlinePx = isName ? 1.75 : 0
     const padCss = isName ? 3 : 2
 
-    ctx.font = `${fontWeight} ${fontSize}px system-ui, sans-serif`
-    ctx.textAlign = "center"
-    ctx.textBaseline = "middle"
+    if (this.lastScratchFont !== font) {
+      ctx.font = font
+      ctx.textAlign = "center"
+      ctx.textBaseline = "middle"
+      this.lastScratchFont = font
+    }
     const metrics = ctx.measureText(text)
     const inkLeft = Number.isFinite(metrics.actualBoundingBoxLeft) ? metrics.actualBoundingBoxLeft : metrics.width / 2
     const inkRight = Number.isFinite(metrics.actualBoundingBoxRight) ? metrics.actualBoundingBoxRight : metrics.width / 2
@@ -758,6 +825,7 @@ export class MapRenderer {
     if (this.scratchCanvas.width < pxW || this.scratchCanvas.height < pxH) {
       this.scratchCanvas.width = Math.max(this.scratchCanvas.width, pxW)
       this.scratchCanvas.height = Math.max(this.scratchCanvas.height, pxH)
+      this.lastScratchFont = ""
     }
 
     if (this.atlasX + pxW + ATLAS_PAD > ATLAS_WIDTH) {
@@ -771,12 +839,14 @@ export class MapRenderer {
 
     const drawCssW = pxW / dpr
     const drawCssH = pxH / dpr
-    ctx.save()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, drawCssW + 2, drawCssH + 2)
-    ctx.font = `${fontWeight} ${fontSize}px system-ui, sans-serif`
-    ctx.textAlign = "center"
-    ctx.textBaseline = "middle"
+    if (this.lastScratchFont !== font) {
+      ctx.font = font
+      ctx.textAlign = "center"
+      ctx.textBaseline = "middle"
+      this.lastScratchFont = font
+    }
     const cx = drawCssW / 2 + (isName ? 0 : (inkLeft - inkRight) / 2)
     const cy = drawCssH / 2 + (isName ? 0 : (inkAscent - inkDescent) / 2)
 
@@ -792,12 +862,14 @@ export class MapRenderer {
       ctx.fillStyle = "#ffffff"
       ctx.fillText(text, cx, cy)
     }
-    ctx.restore()
 
     if (!this.contextLost) {
       const gl = this.gl
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture)
+      if (!this.atlasBound) {
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture)
+        this.atlasBound = true
+      }
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1)
       gl.texSubImage2D(
         gl.TEXTURE_2D,
@@ -822,7 +894,7 @@ export class MapRenderer {
     }
     this.atlasX += pxW + ATLAS_PAD
     if (pxH > this.atlasRowH) this.atlasRowH = pxH
-    this.entriesFor(style).set(text, entry)
+    entries.set(text, entry)
     return entry
   }
 
@@ -937,14 +1009,34 @@ export class MapRenderer {
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, count * stride)
   }
 
+  private setDepth(test: boolean, mask: boolean) {
+    const gl = this.gl
+    if (test !== this.depthTestEnabled) {
+      if (test) gl.enable(gl.DEPTH_TEST)
+      else gl.disable(gl.DEPTH_TEST)
+      this.depthTestEnabled = test
+    }
+    if (mask !== this.depthMaskEnabled) {
+      gl.depthMask(mask)
+      this.depthMaskEnabled = mask
+    }
+  }
+
+  private useProgram(program: WebGLProgram) {
+    if (this.activeProgram !== program) {
+      this.gl.useProgram(program)
+      this.activeProgram = program
+    }
+  }
+
   beginFrame(cam: CameraView) {
     if (this.contextLost || cam.width <= 0 || cam.height <= 0) return
     this.resize(cam.width, cam.height, cam.dpr)
+    this.frameId++
     const gl = this.gl
-    gl.depthMask(true)
+    this.setDepth(false, true)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
-    gl.disable(gl.DEPTH_TEST)
-    gl.depthMask(false)
+    this.setDepth(false, false)
   }
 
   drawRects(batch: RectBatch, cam: CameraView, opacity = 1, stacked = false) {
@@ -952,27 +1044,23 @@ export class MapRenderer {
     const gl = this.gl
     const state = this.getRectBuffer(batch)
     this.uploadIfNeeded(state, batch.data, batch.count, RECT_STRIDE, batch.version)
-
-    if (stacked) {
-      gl.enable(gl.DEPTH_TEST)
-      gl.depthMask(true)
-    } else {
-      gl.disable(gl.DEPTH_TEST)
-      gl.depthMask(false)
-    }
+    this.setDepth(stacked, stacked)
 
     let dwx = batch.originWx - cam.centerWx
     if (dwx > 0.5) dwx -= 1
     else if (dwx < -0.5) dwx += 1
     const dwy = batch.originWy - cam.centerWy
 
-    gl.useProgram(this.rectProgram)
+    this.useProgram(this.rectProgram)
+    if (this.rectCamFrame !== this.frameId) {
+      this.rectCamFrame = this.frameId
+      gl.uniform2f(this.rectU.centerScreen, cam.centerScreenX, cam.centerScreenY)
+      gl.uniform2f(this.rectU.invViewport, 2 / cam.width, 2 / cam.height)
+      gl.uniform2f(this.rectU.rot, cam.cosB, cam.sinB)
+      gl.uniform1f(this.rectU.worldSize, cam.worldSize)
+      gl.uniform1f(this.rectU.invDpr, this.invDpr)
+    }
     gl.uniform2f(this.rectU.originDelta, dwx, dwy)
-    gl.uniform2f(this.rectU.centerScreen, cam.centerScreenX, cam.centerScreenY)
-    gl.uniform2f(this.rectU.viewport, cam.width, cam.height)
-    gl.uniform2f(this.rectU.rot, cam.cosB, cam.sinB)
-    gl.uniform1f(this.rectU.worldSize, cam.worldSize)
-    gl.uniform1f(this.rectU.dpr, this.currentDpr)
     gl.uniform1f(this.rectU.opacity, opacity)
     gl.uniform1f(this.rectU.useDepth, stacked ? 1 : 0)
     gl.uniform1f(this.rectU.depthStep, 1.8 / Math.max(1, state.count))
@@ -982,27 +1070,30 @@ export class MapRenderer {
     gl.bindVertexArray(null)
   }
 
-  drawArrows(batch: ArrowBatch, cam: CameraView) {
-    if (this.contextLost || batch.count === 0 || cam.width <= 0 || cam.height <= 0) return
+  drawArrows(batch: ArrowBatch, cam: CameraView, chevron = false, opacity = 1) {
+    if (this.contextLost || batch.count === 0 || opacity <= 0 || cam.width <= 0 || cam.height <= 0) return
     const gl = this.gl
     const state = this.getArrowBuffer(batch)
     this.uploadIfNeeded(state, batch.data, batch.count, ARROW_STRIDE, batch.version)
-
-    gl.disable(gl.DEPTH_TEST)
-    gl.depthMask(false)
+    this.setDepth(false, false)
 
     let dwx = batch.originWx - cam.centerWx
     if (dwx > 0.5) dwx -= 1
     else if (dwx < -0.5) dwx += 1
     const dwy = batch.originWy - cam.centerWy
 
-    gl.useProgram(this.arrowProgram)
+    this.useProgram(this.arrowProgram)
+    if (this.arrowCamFrame !== this.frameId) {
+      this.arrowCamFrame = this.frameId
+      gl.uniform2f(this.arrowU.centerScreen, cam.centerScreenX, cam.centerScreenY)
+      gl.uniform2f(this.arrowU.invViewport, 2 / cam.width, 2 / cam.height)
+      gl.uniform2f(this.arrowU.rot, cam.cosB, cam.sinB)
+      gl.uniform1f(this.arrowU.worldSize, cam.worldSize)
+      gl.uniform1f(this.arrowU.invDpr, this.invDpr)
+    }
     gl.uniform2f(this.arrowU.originDelta, dwx, dwy)
-    gl.uniform2f(this.arrowU.centerScreen, cam.centerScreenX, cam.centerScreenY)
-    gl.uniform2f(this.arrowU.viewport, cam.width, cam.height)
-    gl.uniform2f(this.arrowU.rot, cam.cosB, cam.sinB)
-    gl.uniform1f(this.arrowU.worldSize, cam.worldSize)
-    gl.uniform1f(this.arrowU.dpr, this.currentDpr)
+    gl.uniform1f(this.arrowU.style, chevron ? 1 : 0)
+    gl.uniform1f(this.arrowU.opacity, opacity)
 
     gl.bindVertexArray(state.vao)
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, state.count)
@@ -1014,32 +1105,30 @@ export class MapRenderer {
     const gl = this.gl
     const state = this.getTextBuffer(batch)
     this.uploadIfNeeded(state, batch.data, batch.count, TEXT_STRIDE, batch.version)
-
-    if (stacked) {
-      gl.enable(gl.DEPTH_TEST)
-      gl.depthMask(false)
-    } else {
-      gl.disable(gl.DEPTH_TEST)
-      gl.depthMask(false)
-    }
+    this.setDepth(stacked, false)
 
     let dwx = batch.originWx - cam.centerWx
     if (dwx > 0.5) dwx -= 1
     else if (dwx < -0.5) dwx += 1
     const dwy = batch.originWy - cam.centerWy
 
-    gl.useProgram(this.textProgram)
+    this.useProgram(this.textProgram)
+    if (this.textCamFrame !== this.frameId) {
+      this.textCamFrame = this.frameId
+      gl.uniform2f(this.textU.centerScreen, cam.centerScreenX, cam.centerScreenY)
+      gl.uniform2f(this.textU.invViewport, 2 / cam.width, 2 / cam.height)
+      gl.uniform2f(this.textU.rot, cam.cosB, cam.sinB)
+      gl.uniform1f(this.textU.worldSize, cam.worldSize)
+    }
     gl.uniform2f(this.textU.originDelta, dwx, dwy)
-    gl.uniform2f(this.textU.centerScreen, cam.centerScreenX, cam.centerScreenY)
-    gl.uniform2f(this.textU.viewport, cam.width, cam.height)
-    gl.uniform2f(this.textU.rot, cam.cosB, cam.sinB)
-    gl.uniform1f(this.textU.worldSize, cam.worldSize)
     gl.uniform1f(this.textU.useDepth, stacked ? 1 : 0)
     gl.uniform1f(this.textU.depthStep, 1.8 / Math.max(1, state.count))
     gl.uniform1f(this.textU.opacity, opacity)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture)
-    gl.uniform1i(this.textU.atlas, 0)
+    if (!this.atlasBound) {
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture)
+      this.atlasBound = true
+    }
 
     gl.bindVertexArray(state.vao)
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, state.count)

@@ -23,7 +23,7 @@ in
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "File with WALTTI_ID and WALTTI_SECRET";
+      description = "File with WALTTI_ID, WALTTI_SECRET, and DIGITRANSIT_KEY";
     };
   };
 
@@ -50,6 +50,7 @@ in
         ExecStart = "${package}/bin/publictransit";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
         Restart = "always";
+        RestartSec = "10s";
         User = "publictransit";
         Group = "publictransit";
 

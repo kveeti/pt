@@ -29,9 +29,162 @@ main {
   contain: strict;
 }
 
-.maplibregl-ctrl-top-right {
-  margin-top: env(safe-area-inset-top);
-  margin-right: env(safe-area-inset-right);
+.info {
+  position: absolute;
+  z-index: 4;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+}
+
+.info-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  min-width: 36px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--glass-edge);
+  border-radius: 999px;
+  background: var(--glass);
+  backdrop-filter: blur(14px) saturate(1.6);
+  color: light-dark(#333, #ddd);
+  font: inherit;
+  cursor: pointer;
+}
+
+.info-toggle svg {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+}
+
+.info-label {
+  max-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0;
+  transition: max-width 250ms var(--ease-out), margin 250ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+
+.info-toggle.is-expanded .info-label {
+  max-width: 140px;
+  margin-left: 6px;
+  margin-right: 4px;
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .info-label {
+    transition: none;
+  }
+}
+
+.info-popover {
+  width: min(360px, calc(100vw - 24px));
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 14px 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--glass-edge);
+  border-radius: 20px;
+  background: var(--glass);
+  backdrop-filter: blur(14px) saturate(1.6);
+  color: light-dark(#1a1a1a, #ececec);
+  transform-origin: var(--transform-origin);
+  transition: opacity 200ms var(--ease-out), scale 200ms var(--ease-out);
+}
+
+.info-popover[data-starting-style],
+.info-popover[data-ending-style] {
+  opacity: 0;
+  scale: 0.95;
+}
+
+.info-popover[data-ending-style] {
+  transition-duration: 150ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .info-popover[data-starting-style],
+  .info-popover[data-ending-style] {
+    scale: 1;
+  }
+}
+
+.info-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.info-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.info-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.info-heading {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: light-dark(#666, #999);
+}
+
+.info-text,
+.info-list {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: light-dark(#333, #d4d4d4);
+}
+
+.info-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 16px;
+}
+
+.info-popover a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.info-note {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: light-dark(#666, #999);
+}
+
+.connection-banner {
+  position: absolute;
+  z-index: 4;
+  top: max(12px, env(safe-area-inset-top));
+  left: 50%;
+  translate: -50% 0;
+  padding: 6px 14px;
+  border: 1px solid var(--glass-edge);
+  border-radius: 999px;
+  background: var(--glass);
+  backdrop-filter: blur(14px) saturate(1.6);
+  color: light-dark(#1c1c1e, #ececef);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 :root {
@@ -39,6 +192,7 @@ main {
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --bottom-gap: env(safe-area-inset-bottom);
   --sheet-folded: calc(80px + var(--bottom-gap));
+  --sheet-min: var(--sheet-folded);
   --sheet-radius: 25px;
   --glass: light-dark(rgb(255 255 255 / 0.7), rgb(36 38 43 / 0.7));
   --glass-edge: light-dark(rgb(0 0 0 / 0.08), rgb(255 255 255 / 0.1));
@@ -412,7 +566,7 @@ main {
 
 @supports (animation-timeline: scroll()) {
   .sheet {
-    clip-path: inset(max(25%, 100% - var(--sheet-folded) - var(--sheet-scroll)) 0 0 0 round var(--sheet-radius) var(--sheet-radius) 0 0);
+    clip-path: inset(max(25%, 100% - var(--sheet-min) - var(--sheet-scroll)) 0 0 0 round var(--sheet-radius) var(--sheet-radius) 0 0);
     animation: sheet-scroll linear both;
     animation-timeline: scroll(self);
     animation-range: 0 10000px;
@@ -433,9 +587,10 @@ main {
 .sheet::before {
   content: "";
   display: block;
-  height: calc(100cqh - var(--sheet-folded));
+  height: calc(100cqh - var(--sheet-min));
 }
 
+.sheet-collapse,
 .sheet-fold,
 .sheet-half {
   position: absolute;
@@ -443,13 +598,19 @@ main {
   scroll-snap-align: start;
 }
 
-.sheet-fold {
+.sheet-collapse {
+  display: none;
   top: 0;
   scroll-snap-stop: always;
 }
 
+.sheet-fold {
+  top: calc(var(--sheet-folded) - var(--sheet-min));
+  scroll-snap-stop: always;
+}
+
 .sheet-half {
-  top: calc(50cqh - var(--sheet-folded));
+  top: calc(50cqh - var(--sheet-min));
 }
 
 .sheet-card {
@@ -494,6 +655,7 @@ main {
 
   .sheet::before,
   .sheet-card::before,
+  .sheet-collapse,
   .sheet-fold,
   .sheet-half {
     display: none;
@@ -621,7 +783,6 @@ main {
   width: 11px;
   height: 11px;
   color: light-dark(#666, #aaa);
-  transition: rotate 120ms linear;
 }
 
 .stop-heading svg {
@@ -750,6 +911,37 @@ a.panel-row-name::after {
 .panel-row.is-canceled .panel-row-name,
 .panel-row.is-canceled .panel-row-time {
   text-decoration: line-through;
+}
+
+.panel-row-time.is-canceled,
+.area-row-later .is-canceled {
+  color: light-dark(#b00, #ff6b6b);
+  text-decoration: line-through;
+}
+
+.panel-stop-times {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  padding: 5px 0;
+}
+
+.panel-stop-time-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.panel-stop-time-line .panel-row-time.is-arrival {
+  font-size: 13px;
+  font-weight: 500;
+  opacity: 0.78;
+}
+
+.panel-stop-time-line:has(.is-arrival) .panel-row-planned {
+  font-size: 12px;
 }
 
 .panel-empty {
@@ -950,14 +1142,29 @@ a.route-badge {
 }
 
 @media (max-width: 639px) {
+  main {
+    --controls-bottom: var(--sheet-folded);
+  }
+
   main:has(.panel.area) {
-    --sheet-folded: calc(118px + var(--bottom-gap));
+    --sheet-collapsed: calc(34px + var(--bottom-gap));
+    --sheet-min: var(--sheet-collapsed);
+    --sheet-folded: calc(var(--area-folded, 120px) + var(--bottom-gap));
+  }
+
+  main:has(.panel.area) .sheet-collapse {
+    display: block;
+  }
+
+  main:has(.sheet[data-collapsed]) {
+    --controls-bottom: var(--sheet-collapsed);
   }
 
   .filters {
     right: auto;
     left: max(12px, env(safe-area-inset-left));
-    bottom: calc(var(--sheet-folded) + 12px);
+    bottom: calc(var(--controls-bottom) + 12px);
+    transition: bottom 200ms var(--ease-out);
   }
 
   .filters-sheet {
@@ -976,15 +1183,18 @@ a.route-badge {
   .alerts {
     right: auto;
     left: calc(max(12px, env(safe-area-inset-left)) + 56px);
-    bottom: calc(var(--sheet-folded) + 12px);
+    bottom: calc(var(--controls-bottom) + 12px);
+    transition: bottom 200ms var(--ease-out);
   }
 
   .locate {
-    bottom: calc(var(--sheet-folded) + 12px);
+    bottom: calc(var(--controls-bottom) + 12px);
+    transition: opacity 150ms var(--ease-out), bottom 200ms var(--ease-out);
   }
 
   .compass {
-    bottom: calc(var(--sheet-folded) + 68px);
+    bottom: calc(var(--controls-bottom) + 68px);
+    transition: opacity 150ms var(--ease-out), bottom 200ms var(--ease-out);
   }
 
   .sheet-content,
@@ -1014,6 +1224,33 @@ a.route-badge {
     display: none;
   }
 
+  .sheet-card:has(.panel.area)::before {
+    width: 48px;
+    height: 3px;
+    margin: 5px 0 1px;
+    transition:
+      width 200ms var(--ease-out),
+      height 200ms var(--ease-out),
+      margin 200ms var(--ease-out),
+      background-color 200ms var(--ease-out);
+  }
+
+  .sheet[data-collapsed] .sheet-card:has(.panel.area)::before {
+    width: 56px;
+    height: 5px;
+    margin: 14px 0 10px;
+    background: light-dark(#b0b0b5, #636366);
+  }
+
+  .sheet .panel.area {
+    transition: opacity 150ms var(--ease-out);
+  }
+
+  .sheet[data-collapsed] .panel.area {
+    opacity: 0;
+    pointer-events: none;
+  }
+
   .panel-list {
     overflow: hidden;
   }
@@ -1030,9 +1267,17 @@ a.route-badge {
   .sheet .panel.area .panel-list {
     overflow: visible;
   }
+}
 
-  .panel-anchor {
-    scroll-margin-top: 50px;
+@media (max-width: 639px) and (prefers-reduced-motion: reduce) {
+  .filters,
+  .alerts,
+  .locate,
+  .compass,
+  .debug-control,
+  .sheet .panel.area,
+  .sheet-card:has(.panel.area)::before {
+    transition: none;
   }
 }
 
@@ -1299,8 +1544,7 @@ main:has(.debug-control) .compass {
 .debug-status,
 .debug-stats {
   border: 1px solid var(--glass-edge);
-  background: light-dark(rgb(255 255 255 / 0.8), rgb(28 30 34 / 0.8));
-  backdrop-filter: blur(14px) saturate(1.6);
+  background: light-dark(rgb(255 255 255 / 0.92), rgb(28 30 34 / 0.92));
 }
 
 .debug-status {
@@ -1316,14 +1560,6 @@ main:has(.debug-control) .compass {
 
 .debug-fps-readout {
   white-space: pre;
-}
-
-.debug-fps-canvas {
-  display: block;
-  width: 56px;
-  height: 18px;
-  border-radius: 4px;
-  background: light-dark(rgb(0 0 0 / 0.04), rgb(255 255 255 / 0.05));
 }
 
 .debug-dot {
@@ -1429,21 +1665,22 @@ main:has(.debug-control) .compass {
 
 @media (max-width: 639px) {
   .debug-control {
-    bottom: calc(var(--sheet-folded) + 16px);
+    bottom: calc(var(--controls-bottom) + 16px);
+    transition: bottom 200ms var(--ease-out);
   }
 
   .debug-control.is-jump {
-    bottom: calc(var(--sheet-folded) + 72px);
+    bottom: calc(var(--controls-bottom) + 72px);
   }
 
   main:has(.debug-control) .compass {
-    bottom: calc(var(--sheet-folded) + 124px);
+    bottom: calc(var(--controls-bottom) + 124px);
   }
 
   .debug-control.is-reset {
     right: auto;
     left: calc(max(12px, env(safe-area-inset-left)) + 4px);
-    bottom: calc(var(--sheet-folded) + 68px);
+    bottom: calc(var(--controls-bottom) + 68px);
   }
 
   .debug-control.is-reset .debug-menu {
@@ -1462,21 +1699,14 @@ main:has(.debug-control) .compass {
 
   .debug-status {
     display: grid;
-    width: 100%;
-    grid-template-columns: auto auto 1fr;
+    width: fit-content;
+    max-width: 100%;
+    grid-template-columns: auto auto;
     gap: 2px 8px;
     padding: 6px 10px;
   }
 
   .debug-position {
     grid-column: 1 / span 2;
-  }
-
-  .debug-fps-canvas {
-    grid-column: 3;
-    grid-row: 1 / span 2;
-    width: 100%;
-    height: 36px;
-    align-self: center;
   }
 }

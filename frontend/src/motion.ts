@@ -19,23 +19,23 @@ export interface Sample {
 }
 
 export interface Report {
-  readonly time: number
-  readonly sentAt: number
-  readonly seenAt: number
-  readonly lon: number
-  readonly lat: number
-  readonly lonPerMs: number
-  readonly latPerMs: number
-  readonly shape: string | null
-  readonly distance: number | null
-  readonly stopDistance: number | null
-  readonly speed: number
-  readonly acceleration: number
-  readonly maxPredictMs: number
-  readonly correctionSeconds: number
-  readonly maxBacktrackMeters: number
-  readonly isDoorOpen: boolean
-  readonly isAtStop: boolean
+  time: number
+  sentAt: number
+  seenAt: number
+  lon: number
+  lat: number
+  lonPerMs: number
+  latPerMs: number
+  shape: string | null
+  distance: number | null
+  stopDistance: number | null
+  speed: number
+  acceleration: number
+  maxPredictMs: number
+  correctionSeconds: number
+  maxBacktrackMeters: number
+  isDoorOpen: boolean
+  isAtStop: boolean
 }
 
 export type Plan =
@@ -116,7 +116,7 @@ export const shapeCoordinates = (shape: Shape): Array<[number, number]> => {
 
 const MAX_DERIVED_SPEED_MPS = 60
 
-export const toReport = (sample: Sample, previous: Report | undefined): Report => {
+const applyReport = (sample: Sample, previous: Report | undefined, out: Report): Report => {
   const { lon, lat, shape, distance } = sample
   const speed = sample.speed !== null && Number.isFinite(sample.speed) ? Math.max(0, sample.speed) : null
   const heading = sample.heading !== null && Number.isFinite(sample.heading) ? sample.heading : null
@@ -137,9 +137,20 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
   if (isStepped) {
     const moved = distance - previous.distance!
     const isSameStep = Math.abs(moved) < 0.5
-    if (isSameStep) return { ...previous, seenAt: sample.time * 1000, speed: speed ?? previous.speed, isDoorOpen, isAtStop, stopDistance }
+    if (isSameStep) {
+      if (out !== previous) Object.assign(out, previous)
+      out.seenAt = sample.time * 1000
+      out.speed = speed ?? previous.speed
+      out.isDoorOpen = isDoorOpen
+      out.isAtStop = isAtStop
+      out.stopDistance = stopDistance
+      return out
+    }
     const isStaleStep = moved < 0 && moved > -2 * positionStepMeters
-    if (isStaleStep) return previous
+    if (isStaleStep) {
+      if (out !== previous) Object.assign(out, previous)
+      return out
+    }
   }
 
   const isRepeat = previous !== undefined &&
@@ -149,7 +160,14 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     distance === previous.distance &&
     (speed === null || Math.abs(speed - previous.speed) < 0.05) &&
     (heading === null || previous.speed < STOPPED_SPEED)
-  if (isRepeat) return { ...previous, isDoorOpen, isAtStop, stopDistance }
+  if (isRepeat) {
+    if (out !== previous) Object.assign(out, previous)
+    out.seenAt = Math.max(previous.seenAt, sample.time * 1000)
+    out.isDoorOpen = isDoorOpen
+    out.isAtStop = isAtStop
+    out.stopDistance = stopDistance
+    return out
+  }
 
   const isSameShape = previous !== undefined && shape !== null && previous.shape === shape
   const sentAt = sample.time * 1000
@@ -162,8 +180,11 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     : sentAt
   const elapsed = previous === undefined ? 0 : time - previous.time
   const hasElapsed = previous !== undefined && elapsed > 0
-  const sentGap = previous === undefined ? 0 : Math.max(0, sentAt - previous.sentAt)
-  const shapeSpeed = hasElapsed ? travelled / elapsed * 1000 : 0
+  const sentGap = previous === undefined ? 0 : Math.max(0, sentAt - previous.seenAt)
+  const speedElapsed = !isStepped && previous !== undefined && previous.speed < STOPPED_SPEED && previous.seenAt > previous.time
+    ? Math.max(1, time - previous.seenAt)
+    : elapsed
+  const shapeSpeed = hasElapsed && speedElapsed > 0 ? travelled / speedElapsed * 1000 : 0
 
   const radians = (heading ?? 0) * Math.PI / 180
   const metersPerMs = (speed ?? 0) / 1000
@@ -198,26 +219,48 @@ export const toReport = (sample: Sample, previous: Report | undefined): Report =
     latPerMs = rawLatPerMs * scale
   }
 
-  return {
-    time,
-    sentAt,
-    seenAt: sentAt,
-    lon,
-    lat,
-    lonPerMs,
-    latPerMs,
-    shape,
-    distance,
-    stopDistance,
-    speed: metersPerSecond,
-    acceleration,
-    maxPredictMs: Math.max(0, sentAt - time) + (profile.predictMs ?? (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS)))),
-    correctionSeconds: profile.correctionSeconds ?? Math.min(MAX_CORRECTION_SECONDS, Math.max(MIN_CORRECTION_SECONDS, sentGap / 1000 * CORRECTION_GAPS)),
-    maxBacktrackMeters: profile.maxBacktrackMeters,
-    isDoorOpen,
-    isAtStop
-  }
+  out.time = time
+  out.sentAt = sentAt
+  out.seenAt = sentAt
+  out.lon = lon
+  out.lat = lat
+  out.lonPerMs = lonPerMs
+  out.latPerMs = latPerMs
+  out.shape = shape
+  out.distance = distance
+  out.stopDistance = stopDistance
+  out.speed = metersPerSecond
+  out.acceleration = acceleration
+  out.maxPredictMs = Math.max(0, sentAt - time) + (profile.predictMs ?? (previous === undefined ? MAX_PREDICT_MS : Math.min(MAX_PREDICT_MS, Math.max(MIN_PREDICT_MS, sentGap * PREDICT_GAPS))))
+  out.correctionSeconds = profile.correctionSeconds ?? Math.min(MAX_CORRECTION_SECONDS, Math.max(MIN_CORRECTION_SECONDS, sentGap / 1000 * CORRECTION_GAPS))
+  out.maxBacktrackMeters = profile.maxBacktrackMeters
+  out.isDoorOpen = isDoorOpen
+  out.isAtStop = isAtStop
+  return out
 }
+
+export const updateReport = (sample: Sample, report: Report): Report => applyReport(sample, report, report)
+
+export const toReport = (sample: Sample, previous: Report | undefined): Report =>
+  applyReport(sample, previous, {
+    time: 0,
+    sentAt: 0,
+    seenAt: 0,
+    lon: 0,
+    lat: 0,
+    lonPerMs: 0,
+    latPerMs: 0,
+    shape: null,
+    distance: null,
+    stopDistance: null,
+    speed: 0,
+    acceleration: 0,
+    maxPredictMs: 0,
+    correctionSeconds: 0,
+    maxBacktrackMeters: 0,
+    isDoorOpen: false,
+    isAtStop: false
+  })
 
 const travelledMeters = (speed: number, acceleration: number, seconds: number) => {
   const movingSeconds = acceleration < 0 ? Math.min(seconds, -speed / acceleration) : seconds
@@ -351,9 +394,13 @@ export const step = (
   } else {
     const dt = Math.min(frameSeconds, report.correctionSeconds)
     const error = target - motion.distance
-    const speed = expectedSpeed + error / report.correctionSeconds
-    const isBacktracking = error < -report.maxBacktrackMeters || plan.kind === "stopped"
-    nextDistance = Math.min(length, Math.max(0, motion.distance + (isBacktracking ? speed : Math.max(0, speed)) * dt))
+    if (plan.kind === "stopped" && Math.abs(error) < 0.02) {
+      nextDistance = target
+    } else {
+      const speed = expectedSpeed + error / report.correctionSeconds
+      const isBacktracking = error < -report.maxBacktrackMeters || plan.kind === "stopped"
+      nextDistance = Math.min(length, Math.max(0, motion.distance + (isBacktracking ? speed : Math.max(0, speed)) * dt))
+    }
   }
   motion.distance = nextDistance
 
@@ -361,8 +408,28 @@ export const step = (
   motion.lastDistance = nextDistance
 
   const startDist = nextDistance - SMOOTHING_SAMPLES * SMOOTHING_STEP_METERS
+  const endDist = nextDistance + SMOOTHING_SAMPLES * SMOOTHING_STEP_METERS
   let seg = findSegment(distances, startDist, motion.segmentIndex)
   motion.segmentIndex = seg
+
+  // Fast path: when the entire smoothing window lies on a single straight segment,
+  // the symmetric weighted average is mathematically identical to evaluating at nextDistance.
+  const segStart = distances[seg]!
+  const segEnd = distances[seg + 1]!
+  if (startDist >= segStart && endDist <= segEnd) {
+    const span = segEnd - segStart
+    const progress = span === 0 ? 0 : (nextDistance - segStart) / span
+    const i0 = seg * 2
+    const fromLon = coordinates[i0]!
+    const fromLat = coordinates[i0 + 1]!
+    const toLon = coordinates[i0 + 2]!
+    const toLat = coordinates[i0 + 3]!
+    motion.lon = fromLon + (toLon - fromLon) * progress
+    motion.lat = fromLat + (toLat - fromLat) * progress
+    motion.heading = bearingScalar(fromLon, fromLat, toLon, toLat) ?? motion.heading
+    return
+  }
+
   const firstLon = coordinates[0]!
   const firstLat = coordinates[1]!
   const lastLon = coordinates[last * 2]!
@@ -396,7 +463,7 @@ export const step = (
       sampleLon = fromLon + (coordinates[i0 + 2]! - fromLon) * progress
       sampleLat = fromLat + (coordinates[i0 + 3]! - fromLat) * progress
     }
-    const weight = (SMOOTHING_SAMPLES + 1 - Math.abs(offset)) / SMOOTHING_WEIGHT
+    const weight = SMOOTHING_SAMPLES + 1 - Math.abs(offset)
     lon += sampleLon * weight
     lat += sampleLat * weight
     if (offset === -HEADING_OFFSET) {
@@ -408,7 +475,8 @@ export const step = (
     }
   }
 
-  motion.lon = lon
-  motion.lat = lat
+  const invWeight = 1 / SMOOTHING_WEIGHT
+  motion.lon = lon * invWeight
+  motion.lat = lat * invWeight
   motion.heading = bearingScalar(headingFromLon, headingFromLat, headingToLon, headingToLat) ?? motion.heading
 }

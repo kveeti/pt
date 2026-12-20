@@ -2,6 +2,9 @@ use crate::timetable::{Pattern, StopTime};
 
 const PASS_MARGIN_METERS: f64 = 30.0;
 const MAX_INTERPOLATION_SECONDS: i64 = 30;
+const MAX_PLAUSIBLE_SPEED_MPS: f64 = 80.0;
+const JUMP_TOLERANCE_METERS: f64 = 300.0;
+const JUMP_CONFIRM_WINDOW_METERS: f64 = 400.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopEventKind {
@@ -38,7 +41,9 @@ pub struct TrackedTrip {
     last_event_time: Option<i64>,
     estimate: Option<i64>,
     sighting: Option<(f64, i64)>,
+    pending_jump: Option<(f64, i64)>,
     seen_at: Option<i64>,
+    ended_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -130,6 +135,7 @@ impl TrackedTrip {
                 record.arrival = Some(event.time);
                 if event.position + 1 == stop_times.len() {
                     self.passed_count = self.passed_count.max(event.position + 1);
+                    self.ended_at.get_or_insert(event.time);
                 } else {
                     self.passed_count = self.passed_count.max(event.position);
                 }
@@ -140,6 +146,9 @@ impl TrackedTrip {
             StopEventKind::Departed => {
                 record.departure = Some(event.time);
                 self.passed_count = self.passed_count.max(event.position + 1);
+                if self.passed_count >= stop_times.len() {
+                    self.ended_at.get_or_insert(event.time);
+                }
                 if is_latest_estimate {
                     self.estimate = Some(event.time - stop_times[event.position].departure());
                 }
@@ -150,6 +159,9 @@ impl TrackedTrip {
                     record.arrival = Some(event.time);
                 }
                 self.passed_count = self.passed_count.max(event.position + 1);
+                if self.passed_count >= stop_times.len() {
+                    self.ended_at.get_or_insert(event.time);
+                }
                 if is_latest_estimate {
                     self.estimate = Some(event.time - stop_times[event.position].departure());
                 }
@@ -184,6 +196,7 @@ impl TrackedTrip {
         self.last_event_stop = None;
         self.last_event_time = None;
         self.estimate = None;
+        self.ended_at = None;
         for &event in events {
             self.record_event(stop_times, event, false);
         }
@@ -213,9 +226,26 @@ impl TrackedTrip {
 
         let distance = pattern
             .zip(observation.distance.filter(|d| d.is_finite()))
-            .map(|(pattern, distance)| {
-                let (from_distance, from_time) = self.sighting.unwrap_or((distance, time));
-                let distance = distance.max(from_distance);
+            .and_then(|(pattern, raw_distance)| {
+                let (from_distance, from_time) = self.sighting.unwrap_or((raw_distance, time));
+                if let Some((prev_dist, prev_time)) = self.sighting {
+                    let dt = (time - prev_time).max(1) as f64;
+                    let max_jump = MAX_PLAUSIBLE_SPEED_MPS * dt + JUMP_TOLERANCE_METERS;
+                    if raw_distance - prev_dist > max_jump {
+                        let is_confirmed = self.pending_jump.is_some_and(|(pending_dist, pending_time)| {
+                            let pending_dt = (time - pending_time).max(1) as f64;
+                            raw_distance >= pending_dist - JUMP_CONFIRM_WINDOW_METERS
+                                && raw_distance - pending_dist
+                                    <= MAX_PLAUSIBLE_SPEED_MPS * pending_dt + JUMP_CONFIRM_WINDOW_METERS
+                        });
+                        if !is_confirmed {
+                            self.pending_jump = Some((raw_distance, time));
+                            return None;
+                        }
+                    }
+                    self.pending_jump = None;
+                }
+                let distance = raw_distance.max(from_distance);
                 if !self.is_authoritative_stops {
                     while let Some(&stop_distance) = pattern.distances.get(self.passed_count) {
                         let is_last = self.passed_count + 1 == stop_times.len();
@@ -255,7 +285,7 @@ impl TrackedTrip {
                     }
                 }
                 self.sighting = Some((distance, time));
-                distance
+                Some(distance)
             });
 
         if !self.is_authoritative_stops
@@ -284,6 +314,9 @@ impl TrackedTrip {
                 }
                 self.passed_count = stop_times.len();
             }
+        }
+        if !stop_times.is_empty() && self.passed_count >= stop_times.len() {
+            self.ended_at.get_or_insert(time);
         }
 
         if distance.is_none() && counted_next.is_none() {
@@ -337,6 +370,7 @@ impl TrackedTrip {
                 record
                     .arrival
                     .or(record.departure)
+                    .or(self.ended_at)
                     .or(self.seen_at)
                     .or_else(|| self.estimate.map(|estimate| last_stop.arrival() + estimate))
                     .unwrap_or(last_stop.arrival()),
@@ -842,5 +876,122 @@ mod tests {
             },
         );
         assert_eq!(tracked.sighting, Some((250.0, 1050)));
+    }
+
+    #[test]
+    fn single_gps_spike_does_not_mark_trip_passed_but_sustained_jump_recovers() {
+        let stops = sample_stops();
+        let pattern = Pattern {
+            shape: "test:loop".to_string(),
+            distances: vec![0.0, 500.0, 1000.0, 1500.0, 2000.0],
+        };
+        let mut tracked = TrackedTrip::default();
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1050,
+                distance: Some(250.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        // One glitchy ping jumps 1700m in 1s to the overlapping terminus segment.
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1051,
+                distance: Some(1980.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        assert!(!tracked.has_ended(&stops));
+        assert_eq!(tracked.passed_count(), 1);
+        assert_eq!(tracked.sighting, Some((250.0, 1050)));
+
+        // Returning to normal position clears the pending jump.
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1052,
+                distance: Some(265.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        assert_eq!(tracked.passed_count(), 1);
+        assert_eq!(tracked.sighting, Some((265.0, 1052)));
+
+        // Two consecutive pings at the new position confirm a genuine recovery jump.
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1055,
+                distance: Some(1600.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1056,
+                distance: Some(1615.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        assert_eq!(tracked.passed_count(), 4);
+    }
+
+    #[test]
+    fn ended_at_latches_when_terminus_passed_after_long_gap() {
+        let stops = sample_stops();
+        let pattern = Pattern {
+            shape: "test:gap".to_string(),
+            distances: vec![0.0, 500.0, 1000.0, 1500.0, 2000.0],
+        };
+        let mut tracked = TrackedTrip::default();
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1500,
+                distance: Some(1800.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        // 60s gap (> MAX_INTERPOLATION_SECONDS), so terminus record has no arrival/departure.
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 1560,
+                distance: Some(1990.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        assert!(tracked.has_ended(&stops));
+        assert_eq!(tracked.expected_end(&stops), Some(1560));
+
+        // Sitting at terminus for 10 minutes must NOT drag expected_end forward.
+        tracked.observe(
+            &stops,
+            Some(&pattern),
+            Observation {
+                time: 2160,
+                distance: Some(1990.0),
+                stop_sequence: None,
+                is_stopped_at_sequence: false,
+            },
+        );
+        assert_eq!(tracked.expected_end(&stops), Some(1560));
     }
 }

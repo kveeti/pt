@@ -2,12 +2,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::tiles::{self, Tiles};
-use crate::timetable::{Mode, StopIndex, Timetable};
+use crate::timetable::{LoadContext, Mode, Timetable};
 
 const METERS_PER_DEGREE: f64 = 111_320.0;
 const MAX_OFFSET_METERS: f64 = 40.0;
@@ -18,12 +20,44 @@ const JUMP_COST: f64 = 0.1;
 const WINDOW_BEHIND_METERS: f64 = 200.0;
 const WINDOW_AHEAD_METERS: f64 = 2000.0;
 const PLACE_RADIUS_METERS: f64 = 150.0;
+const MAX_GTFS_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DIGITRANSIT_DATA_URL: &str = "https://api.digitransit.fi/routing-data/";
 pub const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
-pub fn read_csv<R: Read>(reader: R) -> csv::Reader<R> {
+static NEXT_NETWORK_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cap = (buf.len() as u64).min(self.remaining.saturating_add(1)) as usize;
+        let read = self.inner.read(&mut buf[..cap])?;
+        if (read as u64) > self.remaining {
+            return Err(std::io::Error::other(format!(
+                "GTFS entry exceeds {MAX_GTFS_ENTRY_BYTES} byte limit"
+            )));
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+pub fn read_csv<R: Read>(reader: R) -> csv::Reader<LimitedReader<R>> {
     csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
-        .from_reader(reader)
+        .from_reader(LimitedReader {
+            inner: reader,
+            remaining: MAX_GTFS_ENTRY_BYTES,
+        })
+}
+
+fn file_modified_unix(path: &str) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    i64::try_from(secs).ok()
 }
 
 pub struct Source {
@@ -38,7 +72,7 @@ impl Source {
     }
 }
 
-pub const SOURCES: [Source; 23] = [
+pub const SOURCES: [Source; 25] = [
     Source {
         id: "hsl",
         gtfs_url: "https://infopalvelut.storage.hsldev.com/gtfs/hsl.zip",
@@ -76,7 +110,7 @@ pub const SOURCES: [Source; 23] = [
     },
     Source {
         id: "foli",
-        gtfs_url: "http://data.foli.fi/gtfs/gtfs.zip",
+        gtfs_url: "https://data.foli.fi/gtfs/gtfs.zip",
         is_without_trains: false,
     },
     Source {
@@ -154,6 +188,16 @@ pub const SOURCES: [Source; 23] = [
         gtfs_url: "https://minfoapi.matkahuolto.fi/gtfs/198/gtfs.zip",
         is_without_trains: false,
     },
+    Source {
+        id: "rauma",
+        gtfs_url: "https://api.digitransit.fi/routing-data/v3/finland/Rauma-gtfs.zip",
+        is_without_trains: false,
+    },
+    Source {
+        id: "varely",
+        gtfs_url: "https://api.digitransit.fi/routing-data/v3/finland/VARELY-gtfs.zip",
+        is_without_trains: false,
+    },
 ];
 
 pub struct Shape {
@@ -206,10 +250,12 @@ pub struct Located {
 
 #[derive(Default)]
 pub struct Network {
+    pub generation: u64,
     pub timetable: Timetable,
     pub tiles: Tiles,
     pub delta_shapes: HashMap<String, Vec<u8>>,
     pub fresh_until: i64,
+    pub digitransit_received_at: Option<i64>,
     shapes: HashMap<String, Shape>,
     candidates: HashMap<String, Vec<String>>,
 }
@@ -432,21 +478,45 @@ impl Shape {
 
 impl Network {
     pub fn new(today: NaiveDate, fresh_until: i64) -> anyhow::Result<Network> {
-        let mut network = Network::default();
-        let mut national_stops: HashMap<String, Vec<StopIndex>> = HashMap::new();
-        let mut heading_sums: Vec<(f64, f64, u32)> = Vec::new();
+        let mut network = Network {
+            generation: NEXT_NETWORK_GENERATION.fetch_add(1, Ordering::Relaxed),
+            ..Network::default()
+        };
+        let mut ctx = LoadContext::default();
         for source in &SOURCES {
             if !Path::new(&source.gtfs_path()).exists() {
-                eprintln!("{}: no timetable", source.id);
+                crate::log_warn!("gtfs", "{}: no timetable", source.id);
                 continue;
             }
-            if let Err(error) =
-                network.load(source, today, &mut national_stops, &mut heading_sums)
-            {
-                eprintln!("loading {}: {error:#}", source.id);
+            let started_at = Instant::now();
+            let stops_before = network.timetable.stops.len();
+            let shapes_before = network.shapes.len();
+            match network.load(source, today, &mut ctx) {
+                Ok(()) => {
+                    if source.gtfs_url.starts_with(DIGITRANSIT_DATA_URL)
+                        && let Some(mtime) = file_modified_unix(&source.gtfs_path())
+                    {
+                        network.digitransit_received_at = Some(
+                            network
+                                .digitransit_received_at
+                                .map_or(mtime, |prev| prev.max(mtime)),
+                        );
+                    }
+                    crate::log_info!(
+                        "gtfs",
+                        "{}: loaded {} stops, {} shapes ({:.2}s)",
+                        source.id,
+                        network.timetable.stops.len() - stops_before,
+                        network.shapes.len() - shapes_before,
+                        started_at.elapsed().as_secs_f64()
+                    );
+                }
+                Err(error) => crate::log_warn!("gtfs", "loading {}: {error:#}", source.id),
             }
         }
-        for (i, &(sin_sum, cos_sum, count)) in heading_sums.iter().enumerate() {
+        crate::log_info!("gtfs", "building stop tiles and shapes");
+        network.timetable.finalize_departures();
+        for (i, &(sin_sum, cos_sum, count)) in ctx.heading_sums.iter().enumerate() {
             if count > 0 && network.timetable.stops[i].mode != Mode::Train {
                 let resultant = sin_sum.hypot(cos_sum) / count as f64;
                 if resultant >= 0.7 {
@@ -494,8 +564,7 @@ impl Network {
         &mut self,
         source: &Source,
         today: NaiveDate,
-        national_stops: &mut HashMap<String, Vec<StopIndex>>,
-        heading_sums: &mut Vec<(f64, f64, u32)>,
+        ctx: &mut LoadContext,
     ) -> anyhow::Result<()> {
         let city = source.id;
         let mut archive = zip::ZipArchive::new(File::open(source.gtfs_path())?)?;
@@ -523,8 +592,7 @@ impl Network {
             &mut archive,
             today,
             &self.shapes,
-            national_stops,
-            heading_sums,
+            ctx,
             |trip| {
                 let (Some(shape_id), Some(direction_id)) = (&trip.shape_id, trip.direction_id)
                 else {
@@ -539,7 +607,8 @@ impl Network {
                         shapes.push(shape.clone());
                     }
                 }
-            })
+            },
+        )
     }
 
     fn group_places(&mut self) -> Vec<Place> {
@@ -620,17 +689,24 @@ impl Network {
 
         // Merge nearby groups with the same normalized name (within and across feeds,
         // e.g. Kamppi metro + bus + street stops, or HSL + Korsisaari stops at Ooppera).
+        // `groups` is sorted by `base`, so only entries in the current `base` slice can match.
         let mut merged_groups: Vec<(Option<String>, String, Vec<usize>)> = Vec::new();
+        let mut base_start = 0usize;
         for (parent, base, members) in groups {
-            let target = merged_groups
+            if merged_groups
+                .get(base_start)
+                .is_some_and(|(_, existing_base, _)| *existing_base != base)
+            {
+                base_start = merged_groups.len();
+            }
+            let target = merged_groups[base_start..]
                 .iter_mut()
-                .find(|(_, existing_base, existing_members)| {
-                    *existing_base == base
-                        && members.iter().any(|&a| {
-                            existing_members
-                                .iter()
-                                .any(|&b| meters_between(&stops[a], &stops[b]) < PLACE_RADIUS_METERS)
-                        })
+                .find(|(_, _, existing_members)| {
+                    members.iter().any(|&a| {
+                        existing_members
+                            .iter()
+                            .any(|&b| meters_between(&stops[a], &stops[b]) < PLACE_RADIUS_METERS)
+                    })
                 });
             match target {
                 Some((existing_parent, _, existing_members)) => {
@@ -1246,5 +1322,24 @@ mod tests {
         assert_eq!(split_number("Kemintie 2423"), Some(("Kemintie", "2423")));
         assert_eq!(split_number("Kaartintie"), None);
         assert_eq!(split_number("Kaartintie 2A"), None);
+    }
+
+    #[test]
+    fn limited_reader_errors_explicitly_when_exceeded() {
+        let mut exact = LimitedReader {
+            inner: &b"hello"[..],
+            remaining: 5,
+        };
+        let mut out = String::new();
+        exact.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "hello");
+
+        let mut over = LimitedReader {
+            inner: &b"hello!"[..],
+            remaining: 5,
+        };
+        let mut out = String::new();
+        let err = over.read_to_string(&mut out).unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
     }
 }

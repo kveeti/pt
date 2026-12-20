@@ -162,6 +162,24 @@ fn live_platform(live: Option<&Arc<LiveTrip>>, position: usize, stop: &Stop) -> 
         .or_else(|| stop.platform.clone())
 }
 
+fn live_departure_time(
+    live: Option<&Arc<LiveTrip>>,
+    position: usize,
+    scheduled_arrival: i64,
+    scheduled_departure: i64,
+) -> Option<i64> {
+    let live = live?;
+    if let Some(departure) = live.departures.get(position).copied().flatten() {
+        return Some(departure);
+    }
+    let arrival = live.arrivals.get(position).copied().flatten()?;
+    if scheduled_departure > scheduled_arrival {
+        Some(arrival.max(scheduled_departure))
+    } else {
+        Some(arrival)
+    }
+}
+
 fn snap_display(time: i64) -> i64 {
     (time + DISPLAY_SNAP_SECONDS / 2).div_euclid(DISPLAY_SNAP_SECONDS) * DISPLAY_SNAP_SECONDS
 }
@@ -326,6 +344,12 @@ struct Instance {
     shape: Option<String>,
 }
 
+#[derive(Default)]
+pub struct LoadContext {
+    pub national_stops: HashMap<String, Vec<StopIndex>>,
+    pub heading_sums: Vec<(f64, f64, u32)>,
+}
+
 impl Timetable {
     pub fn load(
         &mut self,
@@ -333,8 +357,7 @@ impl Timetable {
         archive: &mut zip::ZipArchive<File>,
         today: NaiveDate,
         shapes: &HashMap<String, Shape>,
-        national_stops: &mut HashMap<String, Vec<StopIndex>>,
-        heading_sums: &mut Vec<(f64, f64, u32)>,
+        ctx: &mut LoadContext,
         mut on_trip: impl FnMut(&Trip),
     ) -> anyhow::Result<()> {
         let city = source.id;
@@ -503,6 +526,13 @@ impl Timetable {
                     let (Some(lon), Some(lat)) = (row.stop_lon, row.stop_lat) else {
                         continue;
                     };
+                    if !lon.is_finite()
+                        || !lat.is_finite()
+                        || !(-180.0..=180.0).contains(&lon)
+                        || !(-90.0..=90.0).contains(&lat)
+                    {
+                        continue;
+                    }
                     let mode = self.trips[instances[trip_instances[0]].trip.0 as usize].mode;
                     let national_id = if row.digistop_id.is_empty() {
                         stop_id
@@ -512,7 +542,7 @@ impl Timetable {
                     let merged = if city == "digitraffic" {
                         None
                     } else {
-                        national_stops
+                        ctx.national_stops
                             .get(national_id)
                             .and_then(|candidates| {
                                 candidates.iter().copied().find(|&candidate| {
@@ -583,7 +613,7 @@ impl Timetable {
                                     .filter(|parent| !parent.is_empty())
                                     .map(|parent| format!("{city}:{parent}")),
                             });
-                            national_stops
+                            ctx.national_stops
                                 .entry(national_id.to_string())
                                 .or_default()
                                 .push(stop);
@@ -604,20 +634,26 @@ impl Timetable {
             let is_timepoint = timepoint_column.is_some_and(|column| &record[column] == b"1");
             for index in trip_instances {
                 let instance = &instances[*index];
+                let (Ok(arrival_u32), Ok(departure_u32)) = (
+                    u32::try_from(instance.midnight + arrival),
+                    u32::try_from(instance.midnight + departure),
+                ) else {
+                    continue;
+                };
                 self.trips[instance.trip.0 as usize]
                     .stop_times
                     .push(StopTime {
                         sequence,
                         stop,
-                        arrival: (instance.midnight + arrival) as u32,
-                        departure: (instance.midnight + departure) as u32,
+                        arrival: arrival_u32,
+                        departure: departure_u32,
                         is_timepoint,
                     });
             }
         }
 
         self.departures.resize_with(self.stops.len(), Vec::new);
-        heading_sums.resize(self.stops.len(), (0.0, 0.0, 0));
+        ctx.heading_sums.resize(self.stops.len(), (0.0, 0.0, 0));
         let mut patterns: HashMap<(String, Vec<StopIndex>), PatternIndex> = HashMap::new();
         for instance in &instances {
             let trip = &mut self.trips[instance.trip.0 as usize];
@@ -651,7 +687,7 @@ impl Timetable {
                         let boarding = stops.len().saturating_sub(1);
                         for i in 0..boarding {
                             if let Some(rad) = shape.heading_at(distances[i]) {
-                                let sum = &mut heading_sums[stops[i].0 as usize];
+                                let sum = &mut ctx.heading_sums[stops[i].0 as usize];
                                 sum.0 += rad.sin();
                                 sum.1 += rad.cos();
                                 sum.2 += 1;
@@ -673,7 +709,7 @@ impl Timetable {
             }
 
             if let Some(direction) = instance.direction {
-                let start_minutes = (first.departure() - instance.midnight) / 60 % (24 * 60);
+                let start_minutes = (first.departure() - instance.midnight).div_euclid(60).rem_euclid(24 * 60);
                 let day = instance.date.format("%Y%m%d");
                 let (hour, minute) = (start_minutes / 60, start_minutes % 60);
                 for route in std::iter::once(instance.route_id.as_str())
@@ -699,12 +735,25 @@ impl Timetable {
                 ));
             }
         }
+
+        Ok(())
+    }
+
+    pub fn finalize_departures(&mut self) {
         for departures in &mut self.departures {
             departures.sort_unstable();
             departures.shrink_to_fit();
         }
+    }
 
-        Ok(())
+    pub fn city_stop_positions<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = [f64; 2]> + 'a {
+        self.stop_indexes
+            .iter()
+            .filter(move |(id, _)| id.starts_with(prefix))
+            .map(|(_, idx)| {
+                let stop = &self.stops[idx.0 as usize];
+                [stop.lon, stop.lat]
+            })
     }
 
     pub fn find(&self, city: &str, trip: &TripDescriptor, now: i64) -> Option<TripIndex> {
@@ -790,6 +839,11 @@ impl Timetable {
 
     pub fn stop_index(&self, id: &str) -> Option<StopIndex> {
         self.stop_indexes.get(id).copied()
+    }
+
+    pub fn stop_position(&self, index: StopIndex) -> [f64; 2] {
+        let stop = &self.stops[index.0 as usize];
+        [stop.lon, stop.lat]
     }
 
     pub fn stop_ids(&self, trip: TripIndex) -> impl Iterator<Item = &str> {
@@ -957,13 +1011,12 @@ impl Timetable {
                 }
                 let position = pos_u32 as usize;
                 let live = live_trips.get(&trip_idx);
-                let live_time = live.and_then(|l| {
-                    l.departures
-                        .get(position)
-                        .copied()
-                        .flatten()
-                        .or_else(|| l.arrivals.get(position).copied().flatten())
-                });
+                let live_time = live_departure_time(
+                    live,
+                    position,
+                    scheduled.stop_times[position].arrival(),
+                    time,
+                );
                 let is_passed = match live {
                     Some(l) if l.is_tracked => position < l.passed_count,
                     Some(l) if position < l.passed_count => true,
@@ -1078,13 +1131,12 @@ impl Timetable {
                 let trip = &self.trips[trip_idx.0 as usize];
                 let position = pos_u32 as usize;
                 let live = live_trips.get(&trip_idx);
-                let live_time = live.and_then(|l| {
-                    l.departures
-                        .get(position)
-                        .copied()
-                        .flatten()
-                        .or_else(|| l.arrivals.get(position).copied().flatten())
-                });
+                let live_time = live_departure_time(
+                    live,
+                    position,
+                    trip.stop_times[position].arrival(),
+                    time,
+                );
                 let is_passed = match live {
                     Some(l) if l.is_tracked => position < l.passed_count,
                     Some(l) if position < l.passed_count => true,
@@ -1207,7 +1259,7 @@ impl Timetable {
                 let live_time = if is_last {
                     live_arrival.or(live_departure)
                 } else {
-                    live_departure.or(live_arrival)
+                    live_departure_time(live, position, arrival, departure)
                 };
                 let is_passed = match live {
                     Some(l) if l.is_tracked => position < l.passed_count,
@@ -1278,6 +1330,20 @@ impl Timetable {
     pub fn trip_index(&self, id: &str) -> Option<TripIndex> {
         self.trip_ids.get(id).copied()
     }
+
+    pub fn same_trip_in(&self, trip: TripIndex, next: &Timetable) -> Option<TripIndex> {
+        let next_trip = next.trip_index(self.trip_id(trip))?;
+        let stop_times = self.stop_times(trip);
+        let next_stop_times = next.stop_times(next_trip);
+        let is_same = stop_times.len() == next_stop_times.len()
+            && stop_times.iter().zip(next_stop_times).all(|(old, new)| {
+                old.sequence == new.sequence
+                    && old.arrival == new.arrival
+                    && old.departure == new.departure
+                    && self.stops[old.stop.0 as usize].id == next.stops[new.stop.0 as usize].id
+            });
+        is_same.then_some(next_trip)
+    }
 }
 
 fn parse_date(text: &str) -> anyhow::Result<NaiveDate> {
@@ -1288,6 +1354,13 @@ fn parse_seconds(text: &[u8]) -> Option<i64> {
     let text = std::str::from_utf8(text).ok()?;
     let mut parts = text.trim().split(':').map(|part| part.parse::<i64>().ok());
     let (hours, minutes, seconds) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some()
+        || hours < 0
+        || !(0..60).contains(&minutes)
+        || !(0..60).contains(&seconds)
+    {
+        return None;
+    }
     Some(hours * 3600 + minutes * 60 + seconds)
 }
 
@@ -1360,6 +1433,31 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_same_trip_at_its_new_position_unless_its_times_changed() {
+        let (previous, trip) = test_timetable();
+        let (mut next, _) = test_timetable();
+        next.trips.insert(
+            0,
+            ScheduledTrip {
+                id: "hsl:t1".to_string(),
+                route: "550".to_string(),
+                route_id: Arc::from("hsl:550"),
+                mode: Mode::Bus,
+                headsign: "Elsewhere".to_string(),
+                stop_times: Vec::new(),
+                pattern: None,
+            },
+        );
+        next.trip_ids.insert("hsl:t1".to_string(), TripIndex(0));
+        next.trip_ids.insert("hsl:t0".to_string(), TripIndex(1));
+        assert!(previous.same_trip_in(trip, &next) == Some(TripIndex(1)));
+
+        next.trips[1].stop_times[1].arrival = 1660;
+        next.trips[1].stop_times[1].departure = 1660;
+        assert!(previous.same_trip_in(trip, &next).is_none());
+    }
+
+    #[test]
     fn tracked_late_bus_never_flickers_passed_and_untracked_ages_out() {
         assert_eq!(snap_display(1604), 1590);
         assert_eq!(snap_display(1605), 1620);
@@ -1400,5 +1498,35 @@ mod tests {
         map.insert(trip, live_untracked);
         let panel = tt.trip_panel(trip, &map, 1814);
         assert!(panel.stops[1].is_passed);
+    }
+
+    #[test]
+    fn parse_seconds_rejects_negative_and_out_of_range_times() {
+        assert_eq!(parse_seconds(b"00:00:00"), Some(0));
+        assert_eq!(parse_seconds(b"25:30:15"), Some(25 * 3600 + 30 * 60 + 15));
+        assert_eq!(parse_seconds(b"-01:00:00"), None);
+        assert_eq!(parse_seconds(b"10:60:00"), None);
+        assert_eq!(parse_seconds(b"10:00:60"), None);
+        assert_eq!(parse_seconds(b"10:00:00:00"), None);
+    }
+
+    #[test]
+    fn live_departure_time_clamps_arrival_fallback_to_scheduled_departure_on_dwell() {
+        let live = Arc::new(LiveTrip {
+            vehicle: None,
+            is_tracked: false,
+            is_canceled: false,
+            passed_count: 0,
+            arrivals: vec![Some(1020), Some(1500), Some(2000)],
+            departures: vec![None, None, Some(2100)],
+            skipped: Vec::new(),
+            tracks: Vec::new(),
+        });
+        // Dwell 1000..1400 with only arrival 1020 -> stays at scheduled departure 1400.
+        assert_eq!(live_departure_time(Some(&live), 0, 1000, 1400), Some(1400));
+        // Dwell 1000..1400 with late arrival 1500 -> uses 1500.
+        assert_eq!(live_departure_time(Some(&live), 1, 1000, 1400), Some(1500));
+        // Explicit live departure always wins.
+        assert_eq!(live_departure_time(Some(&live), 2, 1900, 2000), Some(2100));
     }
 }
