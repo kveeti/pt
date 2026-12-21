@@ -1,5 +1,7 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use opentelemetry::KeyValue;
 use reqwest::StatusCode;
 use reqwest::header::{ETAG, HeaderValue, IF_NONE_MATCH};
 use tokio::sync::mpsc;
@@ -7,6 +9,7 @@ use tokio::sync::mpsc;
 use crate::feeds::VehiclePosition;
 use crate::gtfs::Network;
 use crate::live::Input;
+use crate::metrics::METRICS;
 use crate::timetable::{StopTime, TripIndex};
 use crate::tracker::Prediction;
 
@@ -137,23 +140,56 @@ pub struct Login {
     pub secret: String,
 }
 
+pub struct Poll {
+    pub city: &'static str,
+    pub kind: &'static str,
+    pub url: &'static str,
+    pub every: Duration,
+    pub login: Option<Login>,
+    pub to_input: fn(&'static str, FeedMessage) -> Input,
+}
+
 pub async fn poll(
-    city: &'static str,
-    url: &'static str,
-    every: Duration,
-    login: Option<Login>,
-    to_input: fn(&'static str, FeedMessage) -> Input,
+    spec: Poll,
     client: reqwest::Client,
     inputs: mpsc::UnboundedSender<Input>,
 ) {
+    let Poll {
+        city,
+        kind,
+        url,
+        every,
+        login,
+        to_input,
+    } = spec;
     let mut etag = None;
     let mut failures = 0u32;
+    let feed = [KeyValue::new("feed", format!("{city}-{kind}"))];
 
     loop {
         if inputs.is_closed() {
             return;
         }
-        let wait = match fetch(&client, url, login.as_ref(), &mut etag).await {
+        let started_at = Instant::now();
+        let result = fetch(&client, url, login.as_ref(), &mut etag).await;
+        let outcome = match &result {
+            Ok(Some(_)) => "updated",
+            Ok(None) => "not_modified",
+            Err(_) => "error",
+        };
+        METRICS.feed_poll_duration.record(
+            started_at.elapsed().as_secs_f64(),
+            &[
+                KeyValue::new("url.full", url),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        if result.is_ok() {
+            METRICS
+                .feed_last_received_at
+                .record(Utc::now().timestamp(), &feed);
+        }
+        let wait = match result {
             Ok(Some(feed)) => {
                 failures = 0;
                 if inputs.send(to_input(city, feed)).is_err() {
@@ -170,7 +206,7 @@ pub async fn poll(
                 let backoff = every
                     .saturating_mul(1u32 << failures.min(4))
                     .min(Duration::from_secs(60));
-                crate::log_warn!("realtime", "{url}: {error} (retry in {backoff:?})");
+                tracing::warn!(url, %error, retry_in = ?backoff, "fetch failed");
                 backoff
             }
         };

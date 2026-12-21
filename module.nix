@@ -20,10 +20,16 @@ in
       description = "Public UDP port for WebTransport";
     };
 
+    environment = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Extra environment variables for the service (e.g. OTEL_SERVICE_NAME, OTEL_EXPORTER_OTLP_ENDPOINT, RUST_LOG)";
+    };
+
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "File with WALTTI_ID, WALTTI_SECRET, and DIGITRANSIT_KEY";
+      description = "File with secrets and environment variables (e.g. WALTTI_ID, WALTTI_SECRET, DIGITRANSIT_KEY, OTEL_EXPORTER_OTLP_HEADERS)";
     };
   };
 
@@ -41,7 +47,7 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      environment = {
+      environment = cfg.environment // {
         PORT = toString cfg.port;
         WEBTRANSPORT_PORT = toString cfg.webtransportPort;
       };

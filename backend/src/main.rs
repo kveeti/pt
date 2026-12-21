@@ -3,10 +3,11 @@ mod feeds;
 mod gtfs;
 mod http;
 mod live;
-mod log;
+mod metrics;
 mod prepared;
 mod protocol;
 mod realtime;
+mod telemetry;
 mod tiles;
 mod timetable;
 mod tracker;
@@ -20,6 +21,8 @@ use chrono::{Days, NaiveTime, TimeZone, Utc};
 use chrono_tz::Europe::Helsinki;
 use gtfs::{DIGITRANSIT_DATA_URL, Network, SOURCES, Source};
 use live::Input;
+use metrics::METRICS;
+use opentelemetry::KeyValue;
 use reqwest::StatusCode;
 use reqwest::header::{
     CACHE_CONTROL, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
@@ -27,6 +30,7 @@ use reqwest::header::{
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, mpsc, watch};
+use tracing::Instrument as _;
 use wtransport::endpoint::IncomingSession;
 use wtransport::endpoint::endpoint_side::Server;
 use wtransport::tls::Sha256DigestFmt;
@@ -54,12 +58,35 @@ async fn serve_client(
     inputs: mpsc::UnboundedSender<Input>,
     network: watch::Receiver<Arc<Network>>,
 ) -> anyhow::Result<()> {
-    let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         incoming.await?.accept().await
     })
     .await
-    .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
-    live::serve(connection, inputs, network).await
+    {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            METRICS
+                .client_handshakes_failed
+                .add(1, &[KeyValue::new("reason", "error")]);
+            return Err(error.into());
+        }
+        Err(_) => {
+            METRICS
+                .client_handshakes_failed
+                .add(1, &[KeyValue::new("reason", "timeout")]);
+            return Err(anyhow::anyhow!("handshake timed out"));
+        }
+    };
+    METRICS.client_sessions_active.add(1, &[]);
+    let started_at = Instant::now();
+    let result = live::serve(connection, inputs, network).await;
+    METRICS.client_sessions_active.add(-1, &[]);
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    METRICS.client_session_duration.record(
+        started_at.elapsed().as_secs_f64(),
+        &[KeyValue::new("outcome", outcome)],
+    );
+    result
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -102,6 +129,7 @@ async fn cleanup_stale_tmp_files() {
     }
 }
 
+#[tracing::instrument(skip_all, fields(source = source.id))]
 async fn download(
     client: &reqwest::Client,
     source: &Source,
@@ -161,7 +189,7 @@ async fn download(
     };
     let mut is_changed = false;
     if !is_not_modified {
-        log_info!("gtfs", "{}: downloading timetable", source.id);
+        tracing::info!(source = source.id, "downloading timetable");
         let temporary = format!("{path}.tmp");
         let mut file = tokio::fs::File::create(&temporary).await?;
         while let Some(chunk) = response.chunk().await? {
@@ -197,19 +225,25 @@ async fn download(
     Ok(is_changed)
 }
 
+#[tracing::instrument]
 fn load_network() -> anyhow::Result<Network> {
     let started_at = Instant::now();
     let today = Utc::now().with_timezone(&Helsinki).date_naive();
-    log_info!("gtfs", "loading timetables for {today}");
+    tracing::info!(%today, "loading timetables");
     let fresh_until = Utc::now().timestamp() + (until_reload() + RELOAD_MARGIN).as_secs() as i64;
     let network = Network::new(today, fresh_until)?;
-    log_info!(
-        "gtfs",
-        "loaded {} shapes, {} stops in {:?}",
-        network.delta_shapes.len(),
-        network.timetable.stops.len(),
-        started_at.elapsed()
+    tracing::info!(
+        shapes = network.delta_shapes.len(),
+        stops = network.timetable.stops.len(),
+        elapsed = ?started_at.elapsed(),
+        "loaded timetable"
     );
+    METRICS.gtfs_loaded_at.record(Utc::now().timestamp(), &[]);
+    if let Some(received_at) = network.digitransit_received_at {
+        METRICS.gtfs_digitransit_received_at.record(received_at, &[]);
+    }
+    METRICS.gtfs_stops.record(network.timetable.stops.len() as u64, &[]);
+    METRICS.gtfs_shapes.record(network.delta_shapes.len() as u64, &[]);
     Ok(network)
 }
 
@@ -264,6 +298,7 @@ fn rotate_certificate(
     Ok(())
 }
 
+#[tracing::instrument(skip_all)]
 async fn download_sources(
     client: &reqwest::Client,
     digitransit_key: Option<&str>,
@@ -271,26 +306,43 @@ async fn download_sources(
 ) -> bool {
     let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
     let mut set = tokio::task::JoinSet::new();
+    let parent = tracing::Span::current();
     for source in sources {
         let client = client.clone();
         let key = digitransit_key.map(str::to_string);
         let limit = limit.clone();
-        set.spawn(async move {
-            let Ok(_permit) = limit.acquire_owned().await else {
-                return false;
-            };
-            match download(&client, source, key.as_deref()).await {
-                Ok(true) => {
-                    log_info!("gtfs", "{}: new timetable", source.id);
-                    true
-                }
-                Ok(false) => false,
-                Err(error) => {
-                    log_warn!("gtfs", "{}: {error}, keeping old timetable", source.id);
-                    false
-                }
+        let span = parent.clone();
+        set.spawn(
+            async move {
+                let Ok(_permit) = limit.acquire_owned().await else {
+                    return false;
+                };
+                let (outcome, changed) = match download(&client, source, key.as_deref()).await {
+                    Ok(true) => {
+                        tracing::info!(source = source.id, "new timetable");
+                        ("updated", true)
+                    }
+                    Ok(false) => ("unchanged", false),
+                    Err(error) => {
+                        tracing::warn!(
+                            source = source.id,
+                            %error,
+                            "download failed, keeping old timetable"
+                        );
+                        ("error", false)
+                    }
+                };
+                METRICS.gtfs_downloads.add(
+                    1,
+                    &[
+                        KeyValue::new("source", source.id),
+                        KeyValue::new("outcome", outcome),
+                    ],
+                );
+                changed
             }
-        });
+            .instrument(span),
+        );
     }
     let mut is_changed = false;
     while let Some(result) = set.join_next().await {
@@ -301,8 +353,22 @@ async fn download_sources(
     is_changed
 }
 
-async fn reload_network(network: &watch::Sender<Arc<Network>>) -> anyhow::Result<()> {
-    let loaded = Arc::new(tokio::task::spawn_blocking(load_network).await??);
+#[tracing::instrument(skip_all, fields(trigger))]
+async fn reload_network(
+    network: &watch::Sender<Arc<Network>>,
+    trigger: &'static str,
+) -> anyhow::Result<()> {
+    let span = tracing::Span::current();
+    let result = tokio::task::spawn_blocking(move || span.in_scope(load_network)).await?;
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    METRICS.gtfs_reloads.add(
+        1,
+        &[
+            KeyValue::new("trigger", trigger),
+            KeyValue::new("outcome", outcome),
+        ],
+    );
+    let loaded = Arc::new(result?);
     network.send_replace(loaded);
     Ok(())
 }
@@ -325,8 +391,8 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => log_info!("server", "received SIGINT, shutting down"),
-        _ = terminate => log_info!("server", "received SIGTERM, shutting down"),
+        _ = ctrl_c => tracing::info!("received SIGINT, shutting down"),
+        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
     }
 }
 
@@ -338,6 +404,7 @@ fn install_crypto_provider() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     install_crypto_provider();
+    let _telemetry = telemetry::Telemetry::start()?;
     let port = env_port("PORT", DEFAULT_PORT)?;
     let webtransport_port = env_port("WEBTRANSPORT_PORT", DEFAULT_WEBTRANSPORT_PORT)?;
     let mut headers = HeaderMap::new();
@@ -353,9 +420,17 @@ async fn main() -> anyhow::Result<()> {
         .filter(|key| !key.is_empty());
 
     cleanup_stale_tmp_files().await;
-    log_info!("gtfs", "checking {} timetable sources", SOURCES.len());
+    tracing::info!(sources = SOURCES.len(), "checking timetable sources");
     download_sources(&client, digitransit_key.as_deref(), SOURCES.iter()).await;
-    let loaded = tokio::task::spawn_blocking(load_network).await??;
+    let loaded_result = tokio::task::spawn_blocking(load_network).await?;
+    METRICS.gtfs_reloads.add(
+        1,
+        &[
+            KeyValue::new("trigger", "startup"),
+            KeyValue::new("outcome", if loaded_result.is_ok() { "ok" } else { "error" }),
+        ],
+    );
+    let loaded = loaded_result?;
     let (network_sender, network) = watch::channel(Arc::new(loaded));
     let (inputs, input_receiver) = mpsc::unbounded_channel();
     let (unmatched_sender, mut unmatched) = mpsc::unbounded_channel();
@@ -393,21 +468,27 @@ async fn main() -> anyhow::Result<()> {
         inputs.clone(),
     ));
     tokio::spawn(realtime::poll(
-        "tampere",
-        "https://gtfsrt.blob.core.windows.net/tampere/tripupdate",
-        Duration::from_secs(5),
-        None,
-        realtime::trip_updates,
+        realtime::Poll {
+            city: "tampere",
+            kind: "trip-updates",
+            url: "https://gtfsrt.blob.core.windows.net/tampere/tripupdate",
+            every: Duration::from_secs(5),
+            login: None,
+            to_input: realtime::trip_updates,
+        },
         client.clone(),
         inputs.clone(),
     ));
     for &(city, url) in alerts::FEEDS {
         tokio::spawn(realtime::poll(
-            city,
-            url,
-            alerts::EVERY,
-            None,
-            alerts::to_input,
+            realtime::Poll {
+                city,
+                kind: "alerts",
+                url,
+                every: alerts::EVERY,
+                login: None,
+                to_input: alerts::to_input,
+            },
             client.clone(),
             inputs.clone(),
         ));
@@ -417,28 +498,34 @@ async fn main() -> anyhow::Result<()> {
             let login = realtime::Login { id, secret };
             for &(city, url) in alerts::WALTTI_FEEDS {
                 tokio::spawn(realtime::poll(
-                    city,
-                    url,
-                    alerts::EVERY,
-                    Some(login.clone()),
-                    alerts::to_input,
+                    realtime::Poll {
+                        city,
+                        kind: "alerts",
+                        url,
+                        every: alerts::EVERY,
+                        login: Some(login.clone()),
+                        to_input: alerts::to_input,
+                    },
                     client.clone(),
                     inputs.clone(),
                 ));
             }
             for &(city, url) in realtime::WALTTI_TRIP_UPDATES {
                 tokio::spawn(realtime::poll(
-                    city,
-                    url,
-                    Duration::from_secs(5),
-                    Some(login.clone()),
-                    realtime::trip_updates,
+                    realtime::Poll {
+                        city,
+                        kind: "trip-updates",
+                        url,
+                        every: Duration::from_secs(30),
+                        login: Some(login.clone()),
+                        to_input: realtime::trip_updates,
+                    },
                     client.clone(),
                     inputs.clone(),
                 ));
             }
         }
-        _ => log_warn!("waltti", "WALTTI_ID or WALTTI_SECRET missing, skipping Waltti feeds"),
+        _ => tracing::warn!("waltti: WALTTI_ID or WALTTI_SECRET missing, skipping Waltti feeds"),
     }
     tokio::spawn(trains::load_snapshot(client.clone(), inputs.clone()));
     tokio::spawn(alerts::poll_train_notices(client.clone(), inputs.clone()));
@@ -477,11 +564,11 @@ async fn main() -> anyhow::Result<()> {
                     let rotated =
                         rotate_certificate(&reload_endpoint, &webtransport_sender, webtransport_port);
                     if let Err(error) = rotated {
-                        log_error!("certificate", "{error}");
+                        tracing::error!(%error, "certificate rotation failed");
                     }
                     download_sources(&client, digitransit_key.as_deref(), SOURCES.iter()).await;
-                    while let Err(error) = reload_network(&network_sender).await {
-                        log_error!("reload", "{error}, retrying in {RELOAD_RETRY:?}");
+                    while let Err(error) = reload_network(&network_sender, "daily").await {
+                        tracing::error!(%error, retry_in = ?RELOAD_RETRY, "reload failed");
                         tokio::time::sleep(RELOAD_RETRY).await;
                     }
                     tokio::spawn(trains::load_snapshot(client.clone(), reload_inputs.clone()));
@@ -490,16 +577,16 @@ async fn main() -> anyhow::Result<()> {
                 _ = checks.tick() => {
                     let is_changed =
                         download_sources(&client, digitransit_key.as_deref(), SOURCES.iter()).await;
-                    if is_changed && let Err(error) = reload_network(&network_sender).await {
-                        log_error!("reload", "{error}");
+                    if is_changed && let Err(error) = reload_network(&network_sender, "hourly").await {
+                        tracing::error!(%error, "reload failed");
                     }
                 }
                 Some(city) = unmatched.recv() => {
                     let sources = SOURCES.iter().filter(|source| source.id == city);
                     let is_changed =
                         download_sources(&client, digitransit_key.as_deref(), sources).await;
-                    if is_changed && let Err(error) = reload_network(&network_sender).await {
-                        log_error!("reload", "{error}");
+                    if is_changed && let Err(error) = reload_network(&network_sender, "unmatched").await {
+                        tracing::error!(%error, "reload failed");
                     }
                 }
             }
@@ -513,7 +600,8 @@ async fn main() -> anyhow::Result<()> {
         loop {
             let incoming = wt_endpoint.accept().await;
             let Ok(permit) = client_limit.clone().try_acquire_owned() else {
-                log_warn!("client", "max concurrent connections reached");
+                tracing::warn!("client: max concurrent connections reached");
+                METRICS.client_sessions_rejected.add(1, &[]);
                 continue;
             };
             let inputs = inputs.clone();
@@ -521,7 +609,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::spawn(async move {
                 let _permit = permit;
                 if let Err(error) = serve_client(incoming, inputs, wt_network).await {
-                    log_warn!("client", "{error}");
+                    tracing::info!(%error, "client disconnected");
                 }
             });
         }
@@ -534,10 +622,7 @@ async fn main() -> anyhow::Result<()> {
     let router = http::router(app, std::env::var("FRONTEND_DIR").ok());
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    log_info!(
-        "server",
-        "http on 127.0.0.1:{port}, webtransport on udp {webtransport_port}"
-    );
+    tracing::info!("http on 127.0.0.1:{port}, webtransport on udp {webtransport_port}");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use opentelemetry::KeyValue;
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use wtransport::error::SendDatagramError;
@@ -11,6 +12,7 @@ use wtransport::{Connection, RecvStream, SendStream};
 use crate::alerts::{Alerts, FeedAlert};
 use crate::feeds::{Vehicle, VehicleStopStatus};
 use crate::gtfs::{Located, Network};
+use crate::metrics::METRICS;
 use crate::protocol::{
     DETAIL_KIND, DETAIL_RECORD_BYTES, Info, MAX_DATAGRAM_BYTES, MAX_WANTED_LINE_BYTES,
     METERS_PER_DEGREE, OVERVIEW_KIND, OVERVIEW_RECORD_BYTES, PanelSnapshot, REGIONAL_OVERVIEW_ZOOM,
@@ -149,6 +151,7 @@ struct Live {
     panel_snapshot: Arc<PanelSnapshot>,
     feed_alerts: BTreeMap<&'static str, Vec<FeedAlert>>,
     alerts: Arc<Alerts>,
+    vehicle_counts: HashMap<(String, String, &'static str), u64>,
     tick: u64,
     sender: broadcast::Sender<Arc<Tick>>,
     unmatched: mpsc::UnboundedSender<String>,
@@ -172,13 +175,16 @@ impl Live {
             && (-90.0..=90.0).contains(&vehicle.lat)
             && (-180.0..=180.0).contains(&vehicle.lon);
         if !is_valid_position {
+            reject_position("invalid_position");
             return;
         }
         let Ok(vehicle_time) = i64::try_from(vehicle.time) else {
+            reject_position("invalid_time");
             return;
         };
         let wall_now = Utc::now().timestamp();
         if vehicle_time > wall_now + MAX_FUTURE_VEHICLE_SECONDS {
+            reject_position("future");
             return;
         }
         let number = match self.numbers.get(&vehicle.id) {
@@ -195,6 +201,7 @@ impl Live {
         };
         let previous = self.vehicles.get(&number);
         if previous.is_some_and(|previous| previous.time > vehicle.time) {
+            reject_position("out_of_order");
             return;
         }
         let mut vehicle_time = vehicle_time;
@@ -220,6 +227,9 @@ impl Live {
             .as_ref()
             .is_some_and(|trip| trip.trip_id.is_some());
         if trip.is_none() && has_trip_id && self.unmatched_cities.insert(vehicle.city.clone()) {
+            METRICS
+                .live_unmatched_reloads
+                .add(1, &[KeyValue::new("city", vehicle.city.clone())]);
             let _ = self.unmatched.send(vehicle.city.clone());
         }
         let route_key = vehicle.trip.as_ref().and_then(|trip| {
@@ -509,18 +519,29 @@ impl Live {
 
     fn record_stop_event(
         &mut self,
-        city: &str,
+        city: &'static str,
         trip: TripDescriptor,
         stop_id: String,
         kind: StopEventKind,
         time: i64,
         infer_skipped: bool,
     ) {
+        let record = |outcome: &'static str| {
+            METRICS.live_stop_events.add(
+                1,
+                &[
+                    KeyValue::new("city", city),
+                    KeyValue::new("outcome", outcome),
+                ],
+            );
+        };
         let timetable = &self.network.timetable;
         let Some(trip) = timetable.find(city, &trip, time) else {
+            record("trip_not_found");
             return;
         };
         let Some(target) = timetable.stop_index(&format!("{city}:{stop_id}")) else {
+            record("stop_not_found");
             return;
         };
         let start = self
@@ -539,8 +560,10 @@ impl Live {
                     .position(|stop_time| stop_time.stop() == target)
             });
         let Some(position) = position else {
+            record("position_not_found");
             return;
         };
+        record("matched");
         let tracked = self.tracked.entry(trip).or_default();
         tracked.record_event(
             stop_times,
@@ -555,6 +578,9 @@ impl Live {
     }
 
     fn update_alerts(&mut self, city: &'static str, alerts: Vec<FeedAlert>) {
+        METRICS
+            .live_alerts
+            .record(alerts.len() as u64, &[KeyValue::new("city", city)]);
         if self.feed_alerts.get(city) == Some(&alerts) {
             return;
         }
@@ -568,14 +594,17 @@ impl Live {
         self.panel_reset_dirty = true;
     }
 
-    fn update_trips(&mut self, city: &str, updates: Vec<TripUpdate>) {
+    fn update_trips(&mut self, city: &'static str, updates: Vec<TripUpdate>) {
         let now = Utc::now().timestamp();
+        let total = updates.len() as u64;
+        let mut matched = 0;
         for update in updates {
             let Some((trip, is_canceled, predictions)) =
                 realtime::match_trip(&self.network, city, update, now)
             else {
                 continue;
             };
+            matched += 1;
             let tracked = self.tracked.entry(trip).or_default();
             if tracked.is_canceled != is_canceled {
                 self.panel_dirty_trips.insert(trip);
@@ -584,12 +613,26 @@ impl Live {
             tracked.predictions = predictions;
             tracked.updated_at = tracked.updated_at.max(now);
         }
+        METRICS.live_trip_updates.add(
+            matched,
+            &[KeyValue::new("city", city), KeyValue::new("is_matched", true)],
+        );
+        METRICS.live_trip_updates.add(
+            total - matched,
+            &[KeyValue::new("city", city), KeyValue::new("is_matched", false)],
+        );
     }
 
     fn update_train(&mut self, train: Train) {
         let Some(matched) = trains::match_train(&self.network, train) else {
+            METRICS
+                .live_train_updates
+                .add(1, &[KeyValue::new("is_matched", false)]);
             return;
         };
+        METRICS
+            .live_train_updates
+            .add(1, &[KeyValue::new("is_matched", true)]);
         let now = Utc::now().timestamp();
         let stop_times = self.network.timetable.stop_times(matched.trip);
         let tracked = self.tracked.entry(matched.trip).or_default();
@@ -858,6 +901,36 @@ impl Live {
         }))
     }
 
+    fn record_counts(&mut self) {
+        for count in self.vehicle_counts.values_mut() {
+            *count = 0;
+        }
+        for vehicle in self.vehicles.values() {
+            let city = vehicle.id.split(':').next().unwrap_or_default();
+            let status = match (vehicle.trip, &vehicle.info.status) {
+                (None, _) => "unmatched",
+                (Some(_), Status::Running) => "running",
+                (Some(_), Status::OffRoute) => "off_route",
+                (Some(_), Status::Ended) => "ended",
+            };
+            *self
+                .vehicle_counts
+                .entry((city.to_owned(), vehicle.info.mode.clone(), status))
+                .or_default() += 1;
+        }
+        for ((city, mode, status), &count) in &self.vehicle_counts {
+            METRICS.live_vehicles.record(
+                count,
+                &[
+                    KeyValue::new("city", city.clone()),
+                    KeyValue::new("mode", mode.clone()),
+                    KeyValue::new("status", *status),
+                ],
+            );
+        }
+        METRICS.live_trips.record(self.tracked.len() as u64, &[]);
+    }
+
     fn advance(&mut self) {
         self.tick += 1;
         let now = Instant::now();
@@ -891,6 +964,7 @@ impl Live {
         let regional_updated = self.tick.is_multiple_of(REGIONAL_OVERVIEW_TICKS);
         if regional_updated {
             self.regional_overview = Arc::new(build_regional_overview(&self.vehicles, now));
+            self.record_counts();
         }
         let wide_updated =
             self.tick == REGIONAL_OVERVIEW_TICKS || self.tick.is_multiple_of(WIDE_OVERVIEW_TICKS);
@@ -902,9 +976,15 @@ impl Live {
             self.panel_reset_dirty = false;
             self.panel_dirty_trips.clear();
             self.panel_snapshot = self.build_panel_snapshot();
+            METRICS
+                .live_panel_rebuilds
+                .add(1, &[KeyValue::new("kind", "full")]);
             true
         } else if let Some(snapshot) = self.apply_dirty_panel_snapshot() {
             self.panel_snapshot = snapshot;
+            METRICS
+                .live_panel_rebuilds
+                .add(1, &[KeyValue::new("kind", "incremental")]);
             true
         } else {
             false
@@ -948,6 +1028,11 @@ impl Live {
     }
 }
 
+fn reject_position(reason: &'static str) {
+    METRICS
+        .live_rejected_positions
+        .add(1, &[KeyValue::new("reason", reason)]);
+}
 fn is_vehicle_fresh(vehicle: &TrackedVehicle, now: Instant, default_fresh: Duration) -> bool {
     let limit = match vehicle.info.mode.as_str() {
         "train" => TRAIN_FRESH.max(default_fresh),
@@ -1036,10 +1121,12 @@ async fn serve_shape_batch(
     .await
     .map_err(|_| anyhow::anyhow!("shape batch read timed out"))??;
     let text = std::str::from_utf8(&request)?;
-    let out = {
+    let (out, found, missing) = {
         let net = network.borrow().clone();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        let mut found = 0u64;
+        let mut missing = 0u64;
         for key in text
             .lines()
             .filter(|line| !line.is_empty())
@@ -1049,22 +1136,41 @@ async fn serve_shape_batch(
                 continue;
             }
             let Some(bytes) = net.delta_shapes.get(key) else {
+                missing += 1;
                 continue;
             };
             let key_bytes = key.as_bytes();
             let Ok(key_len) = u16::try_from(key_bytes.len()) else {
                 continue;
             };
+            found += 1;
             out.extend(key_len.to_le_bytes());
             out.extend(key_bytes);
             out.extend((bytes.len() as u32).to_le_bytes());
             out.extend(bytes);
         }
-        out
+        (out, found, missing)
     };
+    if found > 0 {
+        METRICS
+            .client_shape_keys
+            .add(found, &[KeyValue::new("outcome", "found")]);
+    }
+    if missing > 0 {
+        METRICS
+            .client_shape_keys
+            .add(missing, &[KeyValue::new("outcome", "missing")]);
+    }
+    let out_bytes = out.len() as u64;
     tokio::time::timeout(STREAM_IO_TIMEOUT, async {
         send.write_all(&out).await?;
         send.finish().await?;
+        METRICS
+            .client_streams_sent
+            .add(1, &[KeyValue::new("kind", "shapes")]);
+        METRICS
+            .client_bytes_sent
+            .add(out_bytes, &[KeyValue::new("transport", "shapes")]);
         Ok::<(), anyhow::Error>(())
     })
     .await
@@ -1088,6 +1194,10 @@ async fn write_control_line(stream: &mut SendStream, bytes: &[u8]) -> anyhow::Re
     tokio::time::timeout(STREAM_IO_TIMEOUT, stream.write_all(bytes))
         .await
         .map_err(|_| anyhow::anyhow!("control stream write timed out"))??;
+    METRICS.client_bytes_sent.add(
+        bytes.len() as u64,
+        &[KeyValue::new("transport", "control")],
+    );
     Ok(())
 }
 
@@ -1113,12 +1223,19 @@ impl OverviewRound {
         if self.records.len() <= 1 {
             return Ok(());
         }
+        let infos_line = vehicles_json_line(&self.infos);
+        let bytes = (infos_line.len() + self.records.len()) as u64;
         tokio::time::timeout(STREAM_IO_TIMEOUT, async {
             let mut send = connection.open_uni().await?.await?;
-            send.write_all(vehicles_json_line(&self.infos).as_bytes())
-                .await?;
+            send.write_all(infos_line.as_bytes()).await?;
             send.write_all(&self.records).await?;
             send.finish().await?;
+            METRICS
+                .client_streams_sent
+                .add(1, &[KeyValue::new("kind", "overview")]);
+            METRICS
+                .client_bytes_sent
+                .add(bytes, &[KeyValue::new("transport", "overview")]);
             anyhow::Ok(())
         })
         .await
@@ -1129,6 +1246,11 @@ impl OverviewRound {
 fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Result<()> {
     let max_size = connection.max_datagram_size().unwrap_or(MAX_DATAGRAM_BYTES);
     if datagram.len() <= max_size {
+        METRICS.client_datagrams_sent.add(1, &[]);
+        METRICS.client_bytes_sent.add(
+            datagram.len() as u64,
+            &[KeyValue::new("transport", "datagram")],
+        );
         return match connection.send_datagram(datagram) {
             Ok(()) | Err(SendDatagramError::TooLarge) | Err(SendDatagramError::UnsupportedByPeer) => {
                 Ok(())
@@ -1149,6 +1271,11 @@ fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Resul
         let mut piece = Vec::with_capacity(1 + chunk.len());
         piece.push(kind);
         piece.extend_from_slice(chunk);
+        METRICS.client_datagrams_sent.add(1, &[]);
+        METRICS.client_bytes_sent.add(
+            piece.len() as u64,
+            &[KeyValue::new("transport", "datagram")],
+        );
         match connection.send_datagram(&piece) {
             Ok(()) | Err(SendDatagramError::TooLarge) | Err(SendDatagramError::UnsupportedByPeer) => {}
             Err(error) => return Err(error.into()),
@@ -1193,6 +1320,7 @@ pub async fn run(
         feed_alerts: BTreeMap::new(),
         alerts: initial_panel.alerts.clone(),
         panel_snapshot: initial_panel,
+        vehicle_counts: HashMap::new(),
         tick: 0,
         sender: broadcast::channel(QUEUED_TICKS).0,
         unmatched,
@@ -1213,7 +1341,14 @@ pub async fn run(
                 }
                 Err(_) => network_open = false,
             },
-            _ = interval.tick() => live.advance(),
+            _ = interval.tick() => {
+                let started_at = Instant::now();
+                live.advance();
+                METRICS
+                    .live_advance_duration
+                    .record(started_at.elapsed().as_secs_f64(), &[]);
+                METRICS.live_queue_length.record(inputs.len() as u64, &[]);
+            }
             input = inputs.recv() => match input {
                 None => break,
                 Some(Input::Vehicle(vehicle)) => live.see(vehicle),
@@ -1388,6 +1523,7 @@ pub async fn serve(
                 let tick = match tick {
                     Ok(tick) => tick,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        METRICS.client_lagged.add(1, &[]);
                         let joined = join(&inputs).await?;
                         known_infos.retain(|number, _| joined.vehicle_metas.contains_key(number));
                         let mut pending_infos: Vec<Arc<str>> = Vec::new();

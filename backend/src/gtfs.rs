@@ -485,7 +485,7 @@ impl Network {
         let mut ctx = LoadContext::default();
         for source in &SOURCES {
             if !Path::new(&source.gtfs_path()).exists() {
-                crate::log_warn!("gtfs", "{}: no timetable", source.id);
+                tracing::warn!(source = source.id, "no timetable");
                 continue;
             }
             let started_at = Instant::now();
@@ -502,19 +502,22 @@ impl Network {
                                 .map_or(mtime, |prev| prev.max(mtime)),
                         );
                     }
-                    crate::log_info!(
-                        "gtfs",
-                        "{}: loaded {} stops, {} shapes ({:.2}s)",
-                        source.id,
-                        network.timetable.stops.len() - stops_before,
-                        network.shapes.len() - shapes_before,
-                        started_at.elapsed().as_secs_f64()
+                    tracing::info!(
+                        source = source.id,
+                        stops = network.timetable.stops.len() - stops_before,
+                        shapes = network.shapes.len() - shapes_before,
+                        elapsed_s = started_at.elapsed().as_secs_f64(),
+                        "loaded source"
                     );
                 }
-                Err(error) => crate::log_warn!("gtfs", "loading {}: {error:#}", source.id),
+                Err(error) => tracing::error!(
+                    source = source.id,
+                    error = format!("{error:#}"),
+                    "loading failed"
+                ),
             }
         }
-        crate::log_info!("gtfs", "building stop tiles and shapes");
+        tracing::info!("building stop tiles and shapes");
         network.timetable.finalize_departures();
         for (i, &(sin_sum, cos_sum, count)) in ctx.heading_sums.iter().enumerate() {
             if count > 0 && network.timetable.stops[i].mode != Mode::Train {

@@ -1,12 +1,14 @@
 use std::time::Duration;
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
+use opentelemetry::KeyValue;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use crate::feeds::Vehicle;
 use crate::gtfs::Network;
 use crate::live::Input;
+use crate::metrics::METRICS;
 use crate::realtime::TripDescriptor;
 use crate::timetable::TripIndex;
 use crate::tracker::{Prediction, StopEvent, StopEventKind};
@@ -126,6 +128,7 @@ pub fn to_vehicle(network: &Network, location: TrainLocation) -> Option<Vehicle>
     })
 }
 
+#[tracing::instrument(skip_all)]
 pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSender<Input>) {
     let mut attempt = 0u32;
     loop {
@@ -144,6 +147,10 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
         }
         match fetch_live_trains(&client).await {
             Ok(trains) => {
+                METRICS.feed_last_received_at.record(
+                    Utc::now().timestamp(),
+                    &[KeyValue::new("feed", "digitraffic-trains-snapshot")],
+                );
                 let passenger: Vec<Train> = trains
                     .into_iter()
                     .filter(|train| {
@@ -153,16 +160,18 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
                         )
                     })
                     .collect();
-                crate::log_info!("digitraffic-trains", "loaded {} live trains", passenger.len());
+                tracing::info!(
+                    trains = passenger.len(),
+                    "digitraffic-trains: loaded live trains"
+                );
                 if inputs.send(Input::TrainSnapshot(passenger)).is_err() {
                     return;
                 }
                 match fetch_train_locations(&client).await {
                     Ok(locations) => {
-                        crate::log_info!(
-                            "digitraffic-trains",
-                            "loaded {} train locations",
-                            locations.len()
+                        tracing::info!(
+                            locations = locations.len(),
+                            "digitraffic-trains: loaded train locations"
                         );
                         for location in locations {
                             if inputs.send(Input::TrainLocation(location)).is_err() {
@@ -171,14 +180,14 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
                         }
                     }
                     Err(error) => {
-                        crate::log_warn!("digitraffic-trains", "locations snapshot: {error}");
+                        tracing::warn!(%error, "digitraffic-trains: locations snapshot failed");
                     }
                 }
                 return;
             }
             Err(error) => {
                 attempt = attempt.saturating_add(1);
-                crate::log_warn!("digitraffic-trains", "snapshot: {error}");
+                tracing::warn!(%error, "digitraffic-trains: snapshot failed");
             }
         }
     }

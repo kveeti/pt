@@ -1,7 +1,8 @@
 use std::path::Path as FilePath;
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{MatchedPath, Path, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
@@ -11,11 +12,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use chrono::Utc;
+use opentelemetry::KeyValue;
 use tokio::sync::watch;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::gtfs::Network;
+use crate::metrics::METRICS;
 use crate::prepared::Prepared;
 use crate::tiles;
 
@@ -26,7 +29,6 @@ static EMPTY_STOP_TILE: LazyLock<Prepared> = LazyLock::new(|| {
     Prepared::new(&serde_json::json!({ "stops": [], "places": [] }))
 });
 static EMPTY_DOT_TILE: LazyLock<Prepared> = LazyLock::new(|| Prepared::binary(Vec::new()));
-
 #[derive(Clone)]
 pub struct App {
     pub network: watch::Receiver<Arc<Network>>,
@@ -47,6 +49,7 @@ pub fn router(app: App, frontend: Option<String>) -> Router {
         .route("/api/tiles/stops/{x}/{y}", get(stop_tile))
         .route("/api/tiles/{z}/{x}/{y}", get(dot_tile))
         .route("/api/{*rest}", any(|| async { StatusCode::NOT_FOUND }))
+        .route_layer(middleware::from_fn(record_request))
         .with_state(app);
 
     let router = match frontend {
@@ -112,6 +115,30 @@ async fn meta(State(app): State<App>) -> impl IntoResponse {
             "digitransitReceivedAt": network.digitransit_received_at,
         })),
     )
+}
+
+async fn record_request(request: Request, next: Next) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|path| path.as_str().to_owned());
+    let method = request.method().to_string();
+    let started_at = Instant::now();
+    let response = next.run(request).await;
+    if let Some(route) = route {
+        METRICS.http_request_duration.record(
+            started_at.elapsed().as_secs_f64(),
+            &[
+                KeyValue::new("http.route", route),
+                KeyValue::new("http.request.method", method),
+                KeyValue::new(
+                    "http.response.status_code",
+                    i64::from(response.status().as_u16()),
+                ),
+            ],
+        );
+    }
+    response
 }
 
 async fn webtransport(State(app): State<App>) -> impl IntoResponse {

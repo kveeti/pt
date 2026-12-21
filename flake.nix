@@ -84,6 +84,7 @@
             pkgs.mosquitto
             pkgs.caddy
             pkgs.openssl
+            pkgs.otel-tui
           ];
         };
       });

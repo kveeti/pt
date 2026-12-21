@@ -1,6 +1,8 @@
 use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
+use chrono::Utc;
+use opentelemetry::KeyValue;
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, Transport};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -8,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::CLIENT_NAME;
 use crate::live::Input;
+use crate::metrics::METRICS;
 use crate::realtime::{FeedMessage, TripDescriptor};
 use crate::tracker::StopEventKind;
 
@@ -268,6 +271,8 @@ pub async fn follow(
     options.set_max_packet_size(max_packet_size, max_packet_size);
     let (client, mut event_loop) = AsyncClient::new(options, 100);
     let mut failures = 0;
+    let mut last_recorded_at = 0i64;
+    let attributes = [KeyValue::new("feed", name.to_owned())];
 
     loop {
         if inputs.is_closed() {
@@ -275,17 +280,23 @@ pub async fn follow(
         }
         match event_loop.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                crate::log_info!(name, "connected");
+                tracing::info!(feed = name, "connected");
                 failures = 0;
                 for &topic in topics {
                     if let Err(error) = client.subscribe(topic, QoS::AtMostOnce).await {
-                        crate::log_warn!(name, "subscribe {topic} failed: {error}");
+                        tracing::warn!(feed = name, topic, %error, "subscribe failed");
                         let _ = client.disconnect().await;
                         break;
                     }
                 }
             }
             Ok(Event::Incoming(Packet::Publish(publish))) => {
+                METRICS.feed_messages.add(1, &attributes);
+                let now = Utc::now().timestamp();
+                if now != last_recorded_at {
+                    last_recorded_at = now;
+                    METRICS.feed_last_received_at.record(now, &attributes);
+                }
                 if let Some(input) = parse(&publish.topic, &publish.payload)
                     && inputs.send(input).is_err()
                 {
@@ -294,13 +305,14 @@ pub async fn follow(
             }
             Ok(_) => {}
             Err(error) => {
+                METRICS.feed_reconnects.add(1, &attributes);
                 failures += 1;
                 let wait = match failures {
                     1 | 2 => 1,
                     3 => 5,
                     _ => 30,
                 };
-                crate::log_warn!(name, "{error}, reconnecting in {wait} s");
+                tracing::warn!(feed = name, %error, "reconnecting in {wait} s");
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         }

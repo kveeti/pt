@@ -2,14 +2,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use chrono_tz::Europe::Helsinki;
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::live::Input;
+use crate::metrics::METRICS;
 use crate::realtime::{FeedMessage, TripDescriptor};
 use crate::timetable::{StopIndex, Timetable, TripIndex};
 use crate::trains::{parse_time, station_code};
@@ -166,19 +168,36 @@ pub async fn poll_train_notices(client: reqwest::Client, inputs: mpsc::Unbounded
         if inputs.is_closed() {
             return;
         }
-        match fetch_train_notices(&client).await {
+        let started_at = Instant::now();
+        let result = fetch_train_notices(&client).await;
+        let outcome = if result.is_ok() { "updated" } else { "error" };
+        METRICS.feed_poll_duration.record(
+            started_at.elapsed().as_secs_f64(),
+            &[
+                KeyValue::new("url.full", TRAIN_NOTICES_URL),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        match result {
             Ok(notices) => {
+                let now = Utc::now();
+                METRICS.feed_last_received_at.record(
+                    now.timestamp(),
+                    &[KeyValue::new("feed", "digitraffic-train-notices")],
+                );
                 if inputs
                     .send(Input::Alerts {
                         city: "digitraffic",
-                        alerts: train_notices(notices, Utc::now()),
+                        alerts: train_notices(notices, now),
                     })
                     .is_err()
                 {
                     return;
                 }
             }
-            Err(error) => crate::log_warn!("alerts", "{TRAIN_NOTICES_URL}: {error}"),
+            Err(error) => {
+                tracing::warn!(url = TRAIN_NOTICES_URL, %error, "train notices fetch failed");
+            }
         }
     }
 }
