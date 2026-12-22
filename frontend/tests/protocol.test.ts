@@ -93,8 +93,13 @@ test("decodeDetailVehicle and decodeOverviewVehicle sanitize Infinity and NaN fl
   ov.setUint32(12, 1_700_000_000, true)
   ov.setFloat32(16, 456.25, true)
   ov.setFloat32(20, Infinity, true)
+  ov.setUint16(24, 1825, true)
 
   const o = decodeOverviewVehicle(ov, 0, info)
   assert.equal(o.distance, 456.25)
   assert.equal(o.speed, null)
+  assert.equal(o.heading, 182.5)
+
+  ov.setUint16(24, 0xffff, true)
+  assert.equal(decodeOverviewVehicle(ov, 0, info).heading, null)
 })

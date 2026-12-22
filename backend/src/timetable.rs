@@ -27,7 +27,7 @@ const PLACE_DEPARTURE_COUNT: usize = 40;
 const PLACE_PASSED_LIMIT: usize = 10;
 const AREA_LOOKAHEAD_SECONDS: i64 = 12 * 60 * 60;
 const AREA_MAX_LINES: usize = 15;
-pub const MAX_AREA_RADIUS_METERS: f64 = 10_000.0;
+pub const MAX_AREA_RADIUS_METERS: f64 = 2_000.0;
 const METERS_PER_DEGREE: f64 = 111_320.0;
 const CROSS_FEED_MERGE_RADIUS_METERS: f64 = 300.0;
 
@@ -65,6 +65,16 @@ impl Mode {
         *self == Mode::Bus
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Bus => "bus",
+            Mode::Tram => "tram",
+            Mode::Metro => "metro",
+            Mode::Train => "train",
+            Mode::Ferry => "ferry",
+        }
+    }
+
     pub fn priority(self) -> u8 {
         match self {
             Mode::Bus => 0,
@@ -94,6 +104,7 @@ pub struct Timetable {
     train_trips: HashMap<(String, u32), TripIndex>,
     departures: Vec<Vec<(i64, TripIndex, u32)>>,
     start_keys: HashMap<String, Vec<TripIndex>>,
+    routes: HashMap<String, (String, Mode)>,
     patterns: Vec<Pattern>,
 }
 
@@ -365,6 +376,10 @@ impl Timetable {
             .iter()
             .filter_map(|offset| today.checked_add_signed(TimeDelta::days(*offset)))
             .collect();
+        let mut midnights: HashMap<NaiveDate, i64> = HashMap::with_capacity(dates.len());
+        for &date in &dates {
+            midnights.insert(date, service_midnight(date)?);
+        }
 
         let mut active: HashMap<String, Vec<NaiveDate>> = HashMap::new();
         if let Ok(calendar) = archive.by_name("calendar.txt") {
@@ -410,15 +425,11 @@ impl Timetable {
         let mut routes = HashMap::new();
         for row in read_csv(archive.by_name("routes.txt")?).deserialize() {
             let row: RouteRow = row?;
+            let mode = Mode::from_route_type(row.route_type);
             let route_id: Arc<str> = Arc::from(format!("{city}:{}", row.route_id));
-            routes.insert(
-                row.route_id,
-                (
-                    row.route_short_name,
-                    Mode::from_route_type(row.route_type),
-                    route_id,
-                ),
-            );
+            self.routes
+                .insert(route_id.to_string(), (row.route_short_name.clone(), mode));
+            routes.insert(row.route_id, (row.route_short_name, mode, route_id));
         }
 
         let mut instances: Vec<Instance> = Vec::new();
@@ -469,7 +480,7 @@ impl Timetable {
                 instances.push(Instance {
                     trip,
                     date: *date,
-                    midnight: service_midnight(*date)?,
+                    midnight: midnights[date],
                     route_id: row.route_id.clone(),
                     route_variant: row.route_variant().map(str::to_string),
                     direction: row.direction_id,
@@ -826,6 +837,16 @@ impl Timetable {
         &self.trips[trip.0 as usize].stop_times
     }
 
+    pub fn trip_route_info(&self, trip: TripIndex) -> (&str, Mode) {
+        let scheduled = &self.trips[trip.0 as usize];
+        (&scheduled.route, scheduled.mode)
+    }
+
+    pub fn route_info(&self, city: &str, route_id: &str) -> Option<(&str, Mode)> {
+        let (route, mode) = self.routes.get(&format!("{city}:{route_id}"))?;
+        Some((route.as_str(), *mode))
+    }
+
     pub fn pattern(&self, trip: TripIndex) -> Option<&Pattern> {
         let pattern = self.trips[trip.0 as usize].pattern?;
         Some(&self.patterns[pattern.0 as usize])
@@ -1047,6 +1068,9 @@ impl Timetable {
                 let key = (departure.mode, departure.route.clone(), departure.headsign.clone());
                 match line_index.get(&key).copied() {
                     None => {
+                        if lines.len() >= AREA_MAX_LINES {
+                            continue;
+                        }
                         let idx = lines.len();
                         line_index.insert(key, idx);
                         lines.push(PanelLine {
@@ -1067,11 +1091,11 @@ impl Timetable {
                     }
                 }
             }
+            if lines.len() >= AREA_MAX_LINES {
+                break;
+            }
         }
 
-        if lines.len() > AREA_MAX_LINES {
-            lines.truncate(AREA_MAX_LINES);
-        }
         AreaPayload {
             lines,
             now: now * 1000,
@@ -1331,6 +1355,14 @@ impl Timetable {
         self.trip_ids.get(id).copied()
     }
 
+    #[cfg(test)]
+    pub fn insert_test_stop(&mut self, stop: Stop) -> StopIndex {
+        let index = StopIndex(self.stops.len() as u32);
+        self.stop_indexes.insert(stop.id.clone(), index);
+        self.stops.push(stop);
+        index
+    }
+
     pub fn same_trip_in(&self, trip: TripIndex, next: &Timetable) -> Option<TripIndex> {
         let next_trip = next.trip_index(self.trip_id(trip))?;
         let stop_times = self.stop_times(trip);
@@ -1528,5 +1560,60 @@ mod tests {
         assert_eq!(live_departure_time(Some(&live), 1, 1000, 1400), Some(1500));
         // Explicit live departure always wins.
         assert_eq!(live_departure_time(Some(&live), 2, 1900, 2000), Some(2100));
+    }
+
+    #[test]
+    fn area_panel_stops_early_at_max_lines_and_keeps_two_departures_from_nearest_stop() {
+        let mut tt = Timetable::default();
+        for s in 0..20u32 {
+            let lon = 24.94 + s as f64 * 0.0002;
+            let lat = 60.17;
+            let id = format!("hsl:s{s}");
+            tt.stops.push(Stop {
+                id: id.clone(),
+                name: format!("Stop {s}"),
+                code: format!("S{s}"),
+                lon,
+                lat,
+                place: id.clone(),
+                platform: None,
+                mode: Mode::Bus,
+                is_detached: false,
+                heading: None,
+                parent: None,
+            });
+            tt.stop_indexes.insert(id, StopIndex(s));
+            tt.tile_stops
+                .entry(tile_of(STOP_ZOOM, lon, lat))
+                .or_default()
+                .push(StopIndex(s));
+            tt.departures.push(Vec::new());
+
+            for d in 0..3u32 {
+                let trip = TripIndex(tt.trips.len() as u32);
+                let dep = 2000 + d * 300;
+                tt.trips.push(ScheduledTrip {
+                    id: format!("hsl:t{s}_{d}"),
+                    route: format!("R{s}"),
+                    route_id: Arc::from(format!("hsl:R{s}")),
+                    mode: Mode::Bus,
+                    headsign: format!("Dest {s}"),
+                    stop_times: vec![StopTime {
+                        sequence: 1,
+                        stop: StopIndex(s),
+                        arrival: dep,
+                        departure: dep,
+                        is_timepoint: true,
+                    }],
+                    pattern: None,
+                });
+                tt.departures[s as usize].push((i64::from(dep), trip, 0));
+            }
+        }
+        let payload = tt.area_panel(24.94, 60.17, 1000.0, &[Mode::Bus], &HashMap::new(), 1900);
+        assert_eq!(payload.lines.len(), AREA_MAX_LINES);
+        assert_eq!(payload.lines[0].route, "R0");
+        assert_eq!(payload.lines[0].departures.len(), LINE_DEPARTURE_COUNT);
+        assert_eq!(payload.lines[AREA_MAX_LINES - 1].route, format!("R{}", AREA_MAX_LINES - 1));
     }
 }

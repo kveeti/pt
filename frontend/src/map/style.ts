@@ -57,12 +57,25 @@ const mixColor = (a: Color, b: Color, amount: number): Color => [
   Math.round(a[2] + (b[2] - a[2]) * amount)
 ]
 
+const LIGHT_PASSED_MIX: Color = [200, 202, 206]
+const DARK_PASSED_MIX: Color = [78, 80, 88]
+
+export const mutedRouteColor = (color: Color, isDark: boolean): Color =>
+  mixColor(color, isDark ? DARK_PASSED_MIX : LIGHT_PASSED_MIX, isDark ? 0.68 : 0.65)
+
 export const DARK_STOP_MODE_COLORS: Record<string, Color> = Object.fromEntries(
   Object.entries(MODE_COLORS).map(([mode, color]) => [mode, mixColor(DARK_STOP_COLORS.border, color, DARK_STOP_MODE_MIX)])
 )
 
 export const TILE_LIST_URL = "https://tiles.openfreemap.org/planet"
 const TILE_STOP_KINDS = ["bus_stop", "tram_stop"]
+const HIDDEN_STYLE_LAYERS = new Set([
+  "water_name_point_label",
+  "water_name_line_label",
+  "highway-shield-us-interstate",
+  "road_shield_us"
+])
+const PLACE_DISTRICT_CLASSES = ["suburb", "quarter"]
 const DARK_ROAD = "rgb(92, 94, 102)"
 export const DARK_CASING = "rgb(30, 31, 35)"
 const DARK_MOTORWAY = "rgb(156, 126, 70)"
@@ -135,12 +148,25 @@ type TileList = {
   readonly attribution: string
 }
 
-export const loadInitialStyle = (mapStyle: string, isDark: boolean) =>
+const POSITRON_STYLE_URL = "https://tiles.openfreemap.org/styles/positron"
+
+const fallbackStyle = (isDark: boolean): maplibregl.StyleSpecification => ({
+  version: 8,
+  sources: {},
+  layers: [
+    {
+      id: "background",
+      type: "background",
+      paint: { "background-color": isDark ? "rgb(40, 41, 45)" : "#f2f3f0" }
+    }
+  ]
+})
+
+export const loadInitialStyle = (isDark: boolean) =>
   Effect.gen(function*() {
-    const styleUrl = `https://tiles.openfreemap.org/styles/${mapStyle}`
     const [fetched, savedTileList] = yield* Effect.all([
       Effect.tryPromise(() =>
-        fetch(styleUrl).then((r) => (r.ok ? (r.json() as Promise<maplibregl.StyleSpecification>) : Promise.reject()))
+        fetch(POSITRON_STYLE_URL).then((r) => (r.ok ? (r.json() as Promise<maplibregl.StyleSpecification>) : Promise.reject()))
       ).pipe(Effect.option),
       Effect.tryPromise(() =>
         caches.match(TILE_LIST_URL).then((r) => (r ? (r.json() as Promise<TileList>) : Promise.reject()))
@@ -148,37 +174,48 @@ export const loadInitialStyle = (mapStyle: string, isDark: boolean) =>
     ], { concurrency: "unbounded" })
 
     if (fetched._tag !== "Some" || !Array.isArray(fetched.value.layers)) {
-      return { style: styleUrl as string | maplibregl.StyleSpecification, lightColors: null }
+      return {
+        style: fallbackStyle(isDark),
+        lightColors: { background: { "background-color": "#f2f3f0" } } as Record<string, Record<string, unknown>>
+      }
     }
 
     const spec = fetched.value
-    if (savedTileList._tag === "Some" && spec.sources.openmaptiles?.type === "vector") {
+    if (
+      savedTileList._tag === "Some" &&
+      Array.isArray(savedTileList.value.tiles) &&
+      savedTileList.value.tiles.length > 0 &&
+      spec.sources.openmaptiles?.type === "vector"
+    ) {
       const { tiles, minzoom, maxzoom, bounds, attribution } = savedTileList.value
       spec.sources.openmaptiles = { type: "vector", tiles, minzoom, maxzoom, bounds, attribution }
     }
 
-    const isPositron = mapStyle === "positron"
     const zoomRanges: Record<string, readonly [number, number]> = {
       building: [13, 24],
-      ...(isPositron
-        ? {
-          highway_major_subtle: [0, 8],
-          highway_major_casing: [8, 24],
-          highway_major_inner: [8, 24],
-          railway: [10, 24],
-          railway_dashline: [10, 24],
-          highway_path: [16, 24]
-        }
-        : {})
+      highway_major_subtle: [0, 8],
+      highway_major_casing: [8, 24],
+      highway_major_inner: [8, 24],
+      railway: [10, 24],
+      railway_dashline: [10, 24],
+      highway_path: [16, 24],
+      waterway_line_label: [13.5, 24],
+      "highway-name-minor": [15.5, 24],
+      "highway-name-path": [17, 24],
+      label_other: [11, 24],
+      label_village: [10.5, 24]
     }
 
     const savedLight: Record<string, Record<string, unknown>> = {}
-    spec.layers = spec.layers.filter((layer) => layer.type !== "fill-extrusion")
+    spec.layers = spec.layers.filter((layer) => layer.type !== "fill-extrusion" && !HIDDEN_STYLE_LAYERS.has(layer.id))
     for (const layer of spec.layers) {
       const zoomRange = zoomRanges[layer.id]
       if (zoomRange !== undefined) {
         layer.minzoom = zoomRange[0]
         layer.maxzoom = zoomRange[1]
+      }
+      if (layer.type === "symbol" && layer.id === "label_other") {
+        layer.filter = ["match", ["get", "class"], PLACE_DISTRICT_CLASSES, true, false]
       }
       if (layer.type === "symbol" && layer["source-layer"] === "poi") {
         layer.filter = [
@@ -187,7 +224,6 @@ export const loadInitialStyle = (mapStyle: string, isDark: boolean) =>
           ["!", ["match", ["get", "subclass"], TILE_STOP_KINDS, true, false]]
         ]
       }
-      if (!isPositron) continue
       if (layer.type === "line" && (layer.id === "highway_minor" || layer.id === "highway_path")) {
         layer.filter = [
           "all",
@@ -214,7 +250,7 @@ export const loadInitialStyle = (mapStyle: string, isDark: boolean) =>
     }
 
     return {
-      style: spec as string | maplibregl.StyleSpecification,
+      style: spec,
       lightColors: savedLight
     }
   })
@@ -223,8 +259,11 @@ export const refreshTileList = (map: maplibregl.Map) =>
   Effect.tryPromise(async () => {
     const response = await fetch(TILE_LIST_URL)
     if (!response.ok) return
-    await (await caches.open("map-tile-list")).put(TILE_LIST_URL, response.clone())
+    if (typeof caches !== "undefined") {
+      await (await caches.open("map-tile-list")).put(TILE_LIST_URL, response.clone())
+    }
     const { tiles } = (await response.json()) as TileList
+    if (!Array.isArray(tiles) || tiles.length === 0) return
     const source = map.getSource<VectorTileSource>("openmaptiles")
-    if (source !== undefined && source.tiles[0] !== tiles[0]) source.setTiles(tiles)
+    if (source !== undefined && source.tiles?.[0] !== tiles[0]) source.setTiles(tiles)
   }).pipe(Effect.ignore)

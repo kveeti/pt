@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::feeds::Vehicle;
 use crate::gtfs::Network;
@@ -12,6 +13,7 @@ use crate::metrics::METRICS;
 use crate::realtime::TripDescriptor;
 use crate::timetable::TripIndex;
 use crate::tracker::{Prediction, StopEvent, StopEventKind};
+use crate::{MAX_FEED_RESPONSE_BYTES, read_bounded_bytes};
 
 pub const MQTT_HOST: &str = "rata-mqtt.digitraffic.fi";
 pub const MQTT_TOPICS: &[&str] = &[
@@ -22,6 +24,7 @@ pub const MQTT_TOPICS: &[&str] = &[
 pub const MAX_PACKET_SIZE: usize = 1024 * 1024;
 const LIVE_TRAINS_URL: &str = "https://rata.digitraffic.fi/api/v1/live-trains";
 const TRAIN_LOCATIONS_URL: &str = "https://rata.digitraffic.fi/api/v1/train-locations/latest/";
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -128,24 +131,49 @@ pub fn to_vehicle(network: &Network, location: TrainLocation) -> Option<Vehicle>
     })
 }
 
+fn snapshot_retry_wait(attempt: u32) -> Duration {
+    let secs = match attempt {
+        1 => 2,
+        2 => 5,
+        3 => 15,
+        4 => 30,
+        _ => 60,
+    };
+    Duration::from_secs(secs)
+}
+
+pub async fn run_snapshots(
+    client: reqwest::Client,
+    inputs: mpsc::UnboundedSender<Input>,
+    trigger: Arc<Notify>,
+) {
+    loop {
+        if inputs.is_closed() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = trigger.notified() => continue,
+            _ = load_snapshot(&client, &inputs) => {}
+        }
+        if inputs.is_closed() {
+            return;
+        }
+        trigger.notified().await;
+    }
+}
+
 #[tracing::instrument(skip_all)]
-pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSender<Input>) {
+async fn load_snapshot(client: &reqwest::Client, inputs: &mpsc::UnboundedSender<Input>) {
     let mut attempt = 0u32;
     loop {
         if inputs.is_closed() {
             return;
         }
         if attempt > 0 {
-            let wait = match attempt {
-                1 => 2,
-                2 => 5,
-                3 => 15,
-                4 => 30,
-                _ => 60,
-            };
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            tokio::time::sleep(snapshot_retry_wait(attempt)).await;
         }
-        match fetch_live_trains(&client).await {
+        match fetch_live_trains(client).await {
             Ok(trains) => {
                 METRICS.feed_last_received_at.record(
                     Utc::now().timestamp(),
@@ -167,23 +195,7 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
                 if inputs.send(Input::TrainSnapshot(passenger)).is_err() {
                     return;
                 }
-                match fetch_train_locations(&client).await {
-                    Ok(locations) => {
-                        tracing::info!(
-                            locations = locations.len(),
-                            "digitraffic-trains: loaded train locations"
-                        );
-                        for location in locations {
-                            if inputs.send(Input::TrainLocation(location)).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "digitraffic-trains: locations snapshot failed");
-                    }
-                }
-                return;
+                break;
             }
             Err(error) => {
                 attempt = attempt.saturating_add(1);
@@ -191,27 +203,55 @@ pub async fn load_snapshot(client: reqwest::Client, inputs: mpsc::UnboundedSende
             }
         }
     }
+
+    let mut loc_attempt = 0u32;
+    loop {
+        if inputs.is_closed() {
+            return;
+        }
+        if loc_attempt > 0 {
+            tokio::time::sleep(snapshot_retry_wait(loc_attempt)).await;
+        }
+        match fetch_train_locations(client).await {
+            Ok(locations) => {
+                tracing::info!(
+                    locations = locations.len(),
+                    "digitraffic-trains: loaded train locations"
+                );
+                for location in locations {
+                    if inputs.send(Input::TrainLocation(location)).is_err() {
+                        return;
+                    }
+                }
+                return;
+            }
+            Err(error) => {
+                loc_attempt = loc_attempt.saturating_add(1);
+                tracing::warn!(%error, "digitraffic-trains: locations snapshot failed");
+            }
+        }
+    }
 }
 
 async fn fetch_live_trains(client: &reqwest::Client) -> anyhow::Result<Vec<Train>> {
-    let bytes = client
+    let response = client
         .get(LIVE_TRAINS_URL)
+        .timeout(SNAPSHOT_TIMEOUT)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    let bytes = read_bounded_bytes(response, MAX_FEED_RESPONSE_BYTES).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn fetch_train_locations(client: &reqwest::Client) -> anyhow::Result<Vec<TrainLocation>> {
-    let bytes = client
+    let response = client
         .get(TRAIN_LOCATIONS_URL)
+        .timeout(SNAPSHOT_TIMEOUT)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    let bytes = read_bounded_bytes(response, MAX_FEED_RESPONSE_BYTES).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

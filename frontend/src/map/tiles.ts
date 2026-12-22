@@ -1,7 +1,11 @@
 import { METERS_PER_DEGREE } from "./protocol.ts"
 
 export const REGIONAL_OVERVIEW_ZOOM = 8
+export const WIDE_OVERVIEW_ZOOM = 6
 export const WIDE_WILDCARD = "6/*"
+export const MAX_WANTED_TILES = 128
+export const MAX_WANTED_OVERVIEW = 128
+const WIDE_WILDCARD_THRESHOLD = 64
 
 export interface TileRange {
   zoom: number
@@ -119,4 +123,82 @@ export const regionalOverviewTiles = (west: number, south: number, east: number,
     }
   }
   return keys
+}
+
+export interface WantedTilesOptions {
+  readonly detailTileZoom: number
+  readonly detailMinZoom: number
+  readonly detailMinPadMeters: number
+  readonly offscreenMargin: number
+  readonly regionalMinZoom: number
+  readonly regionalMaxZoom: number
+  readonly regionalRadiusMeters: number
+  readonly regionalMidRadiusMeters: number
+}
+
+export interface WantedTileSelection {
+  readonly tiles: Array<string>
+  readonly overview: Array<string>
+  readonly overviewTier: "regional" | "wide"
+}
+
+export const selectWantedTiles = (
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+  zoom: number,
+  options: WantedTilesOptions
+): WantedTileSelection => {
+  const cosLat = Math.max(0.1, Math.cos((south + north) / 2 * Math.PI / 180))
+  const detailPadLon = Math.max(
+    (east - west) * options.offscreenMargin,
+    options.detailMinPadMeters / (METERS_PER_DEGREE * cosLat)
+  )
+  const detailPadLat = Math.max(
+    (north - south) * options.offscreenMargin,
+    options.detailMinPadMeters / METERS_PER_DEGREE
+  )
+
+  let tiles: Array<string> = []
+  if (zoom >= options.detailMinZoom) {
+    const padded = tileKeys(
+      west - detailPadLon,
+      south - detailPadLat,
+      east + detailPadLon,
+      north + detailPadLat,
+      options.detailTileZoom,
+      0
+    )
+    if (padded.length <= MAX_WANTED_TILES) {
+      tiles = padded
+    } else {
+      const unpadded = tileKeys(west, south, east, north, options.detailTileZoom, 0)
+      if (unpadded.length <= MAX_WANTED_TILES) {
+        tiles = unpadded
+      }
+    }
+  }
+
+  const wideTiles = (): Array<string> => {
+    const wide = tileKeys(west, south, east, north, WIDE_OVERVIEW_ZOOM, 0)
+    return wide.length > WIDE_WILDCARD_THRESHOLD ? [WIDE_WILDCARD] : wide
+  }
+
+  if (zoom >= options.regionalMaxZoom && tiles.length > 0) {
+    return { tiles, overview: [], overviewTier: "regional" }
+  }
+  if (zoom >= options.regionalMinZoom) {
+    const radius = zoom >= 10 ? options.regionalMidRadiusMeters : options.regionalRadiusMeters
+    const regional = regionalOverviewTiles(west, south, east, north, radius)
+    if (regional.length <= MAX_WANTED_OVERVIEW) {
+      return { tiles, overview: regional, overviewTier: "regional" }
+    }
+    const tightRegional = tileKeys(west, south, east, north, REGIONAL_OVERVIEW_ZOOM, 0)
+    if (tightRegional.length <= MAX_WANTED_OVERVIEW) {
+      return { tiles, overview: tightRegional, overviewTier: "regional" }
+    }
+    return { tiles, overview: wideTiles(), overviewTier: "wide" }
+  }
+  return { tiles, overview: wideTiles(), overviewTier: "wide" }
 }

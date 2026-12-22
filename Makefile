@@ -21,6 +21,8 @@ dev: backdev frontdev
 lanproxy: $(CERT)
 	@caddy run --adapter caddyfile --config Caddyfile
 
+lan lanprod: export WEBTRANSPORT_PORT ?= 23433
+
 lan: dev lanproxy
 
 lanprod: backdev frontprod lanproxy

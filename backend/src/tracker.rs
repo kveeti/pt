@@ -87,7 +87,15 @@ impl TrackedTrip {
     }
 
     pub fn is_skipped(&self, position: usize) -> bool {
-        self.records.get(position).is_some_and(|r| r.is_skipped)
+        let record = self.records.get(position).copied().unwrap_or_default();
+        record.is_skipped
+            || (!record.is_actual
+                && self
+                    .predictions
+                    .get(position)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|prediction| prediction.is_skipped))
     }
 
     pub fn has_ended(&self, stop_times: &[StopTime]) -> bool {
@@ -457,6 +465,9 @@ impl TrackedTrip {
             }
 
             let is_departure_anchored = position == next && anchor_to_departure;
+            if is_departure_anchored && stop_time.is_timepoint {
+                delay = delay.map(|delay| delay.max(0));
+            }
             let stop_delay = delay;
             if stop_time.is_timepoint && !is_departure_anchored {
                 let dwell = stop_time.departure() - stop_time.arrival();
@@ -806,6 +817,26 @@ mod tests {
     }
 
     #[test]
+    fn arrived_early_at_timepoint_holds_until_scheduled_departure() {
+        let stops = sample_stops();
+        let mut tracked = TrackedTrip::default();
+
+        tracked.record_event(
+            &stops,
+            StopEvent {
+                position: 1,
+                kind: StopEventKind::Arrived,
+                time: 1060,
+            },
+            false,
+        );
+        let statuses = tracked.stops(&stops, 1070, true);
+        assert_eq!(statuses[1].arrival, Some(1060));
+        assert_eq!(statuses[1].departure, Some(1180));
+        assert_eq!(statuses[2].arrival, Some(stops[2].arrival()));
+    }
+
+    #[test]
     fn apply_authoritative_stops_replaces_stale_records() {
         let stops = sample_stops();
         let mut tracked = TrackedTrip::default();
@@ -993,5 +1024,31 @@ mod tests {
             },
         );
         assert_eq!(tracked.expected_end(&stops), Some(1560));
+    }
+
+    #[test]
+    fn is_skipped_reflects_cancelled_prediction_stops() {
+        let stops = sample_stops();
+        let mut tracked = TrackedTrip::default();
+        tracked.apply_authoritative_stops(
+            &stops,
+            false,
+            &[],
+            vec![
+                None,
+                Some(Prediction {
+                    arrival: None,
+                    departure: None,
+                    is_skipped: true,
+                }),
+                None,
+                None,
+                None,
+            ],
+            1000,
+        );
+        assert!(!tracked.is_skipped(0));
+        assert!(tracked.is_skipped(1));
+        assert!(!tracked.is_skipped(2));
     }
 }

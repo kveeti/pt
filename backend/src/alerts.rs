@@ -1,6 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -10,15 +11,18 @@ use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::feed_health::{FeedHealth, FeedKind};
 use crate::live::Input;
 use crate::metrics::METRICS;
-use crate::realtime::{FeedMessage, TripDescriptor};
+use crate::realtime::{FeedMessage, TripDescriptor, poll_backoff};
 use crate::timetable::{StopIndex, Timetable, TripIndex};
 use crate::trains::{parse_time, station_code};
+use crate::{MAX_FEED_RESPONSE_BYTES, read_bounded_bytes};
 
 static NEXT_ALERTS_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub const EVERY: Duration = Duration::from_secs(60);
+const TRAIN_NOTICES_TIMEOUT: Duration = Duration::from_secs(15);
 const TRAIN_NOTICES_URL: &str = "https://rata.digitraffic.fi/api/v1/passenger-information/active";
 const WEEK_DAYS: [&str; 7] = [
     "MONDAY",
@@ -160,11 +164,13 @@ struct DeliveryRules {
     week_days: Vec<String>,
 }
 
-pub async fn poll_train_notices(client: reqwest::Client, inputs: mpsc::UnboundedSender<Input>) {
-    let mut interval = tokio::time::interval(EVERY);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+pub async fn poll_train_notices(
+    client: reqwest::Client,
+    inputs: mpsc::UnboundedSender<Input>,
+    health: Arc<FeedHealth>,
+) {
+    let mut failures = 0u32;
     loop {
-        interval.tick().await;
         if inputs.is_closed() {
             return;
         }
@@ -178,13 +184,15 @@ pub async fn poll_train_notices(client: reqwest::Client, inputs: mpsc::Unbounded
                 KeyValue::new("outcome", outcome),
             ],
         );
-        match result {
+        let wait = match result {
             Ok(notices) => {
+                failures = 0;
                 let now = Utc::now();
                 METRICS.feed_last_received_at.record(
                     now.timestamp(),
                     &[KeyValue::new("feed", "digitraffic-train-notices")],
                 );
+                health.report_poll_ok("digitraffic", FeedKind::Alerts, now.timestamp());
                 if inputs
                     .send(Input::Alerts {
                         city: "digitraffic",
@@ -194,22 +202,34 @@ pub async fn poll_train_notices(client: reqwest::Client, inputs: mpsc::Unbounded
                 {
                     return;
                 }
+                EVERY
             }
             Err(error) => {
-                tracing::warn!(url = TRAIN_NOTICES_URL, %error, "train notices fetch failed");
+                failures = failures.saturating_add(1);
+                let backoff = poll_backoff(EVERY, failures);
+                health.report_poll_error(
+                    "digitraffic",
+                    FeedKind::Alerts,
+                    failures,
+                    backoff,
+                    Utc::now().timestamp(),
+                );
+                tracing::warn!(url = TRAIN_NOTICES_URL, %error, retry_in = ?backoff, "train notices fetch failed");
+                backoff
             }
-        }
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
 async fn fetch_train_notices(client: &reqwest::Client) -> anyhow::Result<Vec<Notice>> {
-    let bytes = client
+    let response = client
         .get(TRAIN_NOTICES_URL)
+        .timeout(TRAIN_NOTICES_TIMEOUT)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    let bytes = read_bounded_bytes(response, MAX_FEED_RESPONSE_BYTES).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -263,19 +283,31 @@ fn shown_periods(notice: &Notice, today: NaiveDate) -> Option<Vec<(i64, Option<i
         .into_iter()
         .flatten()
         .filter_map(|message| message.delivery_rules.as_ref())
-        .find(|rules| rules.start_date_time.is_some());
+        .find(|rules| {
+            rules.start_date_time.is_some()
+                || (rules.start_time.is_some() && rules.end_time.is_some())
+        });
     let Some(rules) = rules else {
         let start = parse_time(&notice.start_validity)?;
         let end = parse_time(&notice.end_validity)?;
         return Some(vec![(start, Some(end))]);
     };
-    let start = parse_time(rules.start_date_time.as_deref()?)?;
+    let start = rules
+        .start_date_time
+        .as_deref()
+        .and_then(parse_time)
+        .or_else(|| parse_time(&notice.start_validity))?;
     let end = rules
         .end_date_time
         .as_deref()
         .and_then(parse_time)
         .or_else(|| parse_time(&notice.end_validity))?;
-    let clock = |text: &Option<String>| NaiveTime::parse_from_str(text.as_deref()?, "%H:%M").ok();
+    let clock = |text: &Option<String>| {
+        let s = text.as_deref()?;
+        NaiveTime::parse_from_str(s, "%H:%M")
+            .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M:%S"))
+            .ok()
+    };
     let (Some(from), Some(to)) = (clock(&rules.start_time), clock(&rules.end_time)) else {
         return Some(vec![(start, Some(end))]);
     };
@@ -343,8 +375,13 @@ pub fn to_input(city: &'static str, feed: FeedMessage) -> Input {
                 .iter()
                 .map(|period| {
                     (
-                        period.start.unwrap_or(0) as i64,
-                        period.end.filter(|&end| end > 0).map(|end| end as i64),
+                        period
+                            .start
+                            .map_or(0, |start| i64::try_from(start).unwrap_or(i64::MAX)),
+                        period
+                            .end
+                            .filter(|&end| end > 0)
+                            .map(|end| i64::try_from(end).unwrap_or(i64::MAX)),
                     )
                 })
                 .collect();
@@ -497,9 +534,6 @@ impl Alerts {
                         trips.insert(trip);
                     }
                 }
-                if !alert.trips.is_empty() && trips.is_empty() && alert.route_ids.is_empty() && alert.stop_ids.is_empty() {
-                    continue;
-                }
                 let station_stops: Vec<(StopIndex, [f64; 2])> = alert
                     .stations
                     .iter()
@@ -521,8 +555,20 @@ impl Alerts {
                     .filter(|id| known_route_ids.contains(id.as_str()))
                     .cloned()
                     .collect();
+                let has_explicit_target = !alert.route_ids.is_empty()
+                    || !alert.stop_ids.is_empty()
+                    || !alert.stations.is_empty()
+                    || !alert.trips.is_empty()
+                    || alert.train.is_some();
+                let has_matched_target = !trips.is_empty()
+                    || !route_ids.is_empty()
+                    || !station_stops.is_empty()
+                    || !direct_stops.is_empty();
+                if !alert.is_everything && has_explicit_target && !has_matched_target {
+                    continue;
+                }
                 let is_citywide = alert.is_everything
-                    || (city_route_count > 0 && route_ids.len() == city_route_count);
+                    || (city_route_count > 1 && route_ids.len() == city_route_count);
                 let stop_bounds = if is_citywide || !route_ids.is_empty() {
                     None
                 } else {
@@ -707,5 +753,156 @@ mod tests {
         let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
         let time = NaiveTime::from_hms_opt(3, 30, 0).unwrap();
         assert!(helsinki_local_timestamp(day, time).is_some());
+    }
+
+    #[test]
+    fn u64_max_active_period_end_does_not_wrap_negative() {
+        let feed = FeedMessage {
+            header: None,
+            entity: vec![crate::realtime::FeedEntity {
+                id: Some("a1".into()),
+                alert: Some(GtfsAlert {
+                    active_period: vec![TimeRange {
+                        start: Some(1_700_000_000),
+                        end: Some(u64::MAX),
+                    }],
+                    informed_entity: vec![EntitySelector {
+                        agency_id: Some("HSL".into()),
+                        ..Default::default()
+                    }],
+                    url: None,
+                    header_text: Some(TranslatedString {
+                        translation: vec![Translation {
+                            text: Some("Service disruption".into()),
+                            language: Some("en".into()),
+                        }],
+                    }),
+                    description_text: None,
+                }),
+                ..Default::default()
+            }],
+        };
+        let Input::Alerts { alerts, .. } = to_input("hsl", feed) else {
+            panic!("expected Alerts");
+        };
+        assert_eq!(alerts.len(), 1);
+        assert!(is_active_at(&alerts[0].periods, 1_800_000_000));
+    }
+
+    #[test]
+    fn delivery_rules_without_start_date_time_still_use_time_window() {
+        let notices: Vec<Notice> = serde_json::from_str(
+            r#"[{
+                "id": "MVM3",
+                "version": 1,
+                "startValidity": "2026-12-12T00:00:00Z",
+                "endValidity": "2026-12-20T00:00:00Z",
+                "stations": ["HKI"],
+                "video": {
+                    "text": { "en": "Night work" },
+                    "deliveryRules": {
+                        "startTime": "01:00:00",
+                        "endTime": "03:00:00"
+                    }
+                }
+            }]"#,
+        )
+        .unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let alerts = train_notices(notices, now);
+        assert_eq!(alerts.len(), 1);
+        assert!(!is_active_at(&alerts[0].periods, now.timestamp()));
+    }
+
+    #[test]
+    fn unmatched_station_notice_is_dropped_instead_of_becoming_nationwide() {
+        let mut tt = Timetable::default();
+        tt.insert_test_stop(crate::gtfs::Stop {
+            id: "digitraffic:HKI_1".into(),
+            name: "Helsinki".into(),
+            code: "HKI".into(),
+            lon: 24.94,
+            lat: 60.17,
+            place: "digitraffic:HKI_1".into(),
+            platform: Some("1".into()),
+            mode: crate::timetable::Mode::Train,
+            is_detached: false,
+            heading: None,
+            parent: None,
+        });
+        let mut feeds = BTreeMap::new();
+        feeds.insert(
+            "digitraffic",
+            vec![
+                FeedAlert {
+                    id: "digitraffic:ghost:1".into(),
+                    title: "Freight siding closed".into(),
+                    text: None,
+                    url: None,
+                    periods: vec![(0, None)],
+                    is_everything: false,
+                    route_ids: Vec::new(),
+                    stop_ids: Vec::new(),
+                    trips: Vec::new(),
+                    stations: vec!["UNKNOWN_FREIGHT".into()],
+                    train: None,
+                },
+                FeedAlert {
+                    id: "digitraffic:hki:1".into(),
+                    title: "Helsinki escalators out".into(),
+                    text: None,
+                    url: None,
+                    periods: vec![(0, None)],
+                    is_everything: false,
+                    route_ids: Vec::new(),
+                    stop_ids: Vec::new(),
+                    trips: Vec::new(),
+                    stations: vec!["HKI".into()],
+                    train: None,
+                },
+            ],
+        );
+        let built = Alerts::new(&feeds, &tt, 1_700_000_000);
+        assert_eq!(built.list.len(), 1);
+        assert_eq!(built.list[0].payload.id, "digitraffic:hki:1");
+    }
+
+    #[test]
+    fn unmatched_route_alert_is_dropped_instead_of_becoming_citywide() {
+        let mut tt = Timetable::default();
+        tt.insert_test_stop(crate::gtfs::Stop {
+            id: "oulu:1".into(),
+            name: "Torinranta".into(),
+            code: "1".into(),
+            lon: 25.47,
+            lat: 65.01,
+            place: "oulu:1".into(),
+            platform: None,
+            mode: crate::timetable::Mode::Bus,
+            is_detached: false,
+            heading: None,
+            parent: None,
+        });
+        let mut feeds = BTreeMap::new();
+        feeds.insert(
+            "oulu",
+            vec![FeedAlert {
+                id: "oulu:inactive".into(),
+                title: "Summer line closed".into(),
+                text: None,
+                url: None,
+                periods: vec![(0, None)],
+                is_everything: false,
+                route_ids: vec!["oulu:999".into()],
+                stop_ids: Vec::new(),
+                trips: Vec::new(),
+                stations: Vec::new(),
+                train: None,
+            }],
+        );
+        let built = Alerts::new(&feeds, &tt, 1_700_000_000);
+        assert!(built.list.is_empty());
     }
 }

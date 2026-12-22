@@ -22,7 +22,7 @@ pub const WIDE_OVERVIEW_ZOOM: u8 = 6;
 pub const WIDE_WILDCARD: &str = "6/*";
 pub const MAX_DATAGRAM_BYTES: usize = 1000;
 pub const DETAIL_RECORD_BYTES: usize = 37;
-pub const OVERVIEW_RECORD_BYTES: usize = 24;
+pub const OVERVIEW_RECORD_BYTES: usize = 26;
 pub const OVERVIEW_KIND: u8 = 0;
 pub const DETAIL_KIND: u8 = 1;
 pub const WIDE_OVERVIEW_KIND: u8 = 2;
@@ -253,6 +253,7 @@ pub fn overview_record(
     time: u64,
     distance: Option<f64>,
     speed: Option<f64>,
+    heading: Option<f64>,
 ) -> Vec<u8> {
     let mut record = Vec::with_capacity(OVERVIEW_RECORD_BYTES);
     record.extend(number.to_le_bytes());
@@ -263,6 +264,11 @@ pub fn overview_record(
         let clean = value.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
         record.extend((clean as f32).to_le_bytes());
     }
+    let encoded_heading = heading
+        .filter(|h| h.is_finite())
+        .map(|h| ((h.rem_euclid(360.0) * 10.0).round() as u16) % 3600)
+        .unwrap_or(u16::MAX);
+    record.extend(encoded_heading.to_le_bytes());
     record
 }
 
@@ -293,6 +299,30 @@ pub fn collect_infos(
         {
             known.insert(number, meta.version);
             out.push(meta.json.clone());
+        }
+    }
+}
+
+pub fn collect_infos_staged(
+    records: &[u8],
+    record_len: usize,
+    metas: &VehicleMetas,
+    base_known: &HashMap<u32, u64>,
+    round_known: &mut HashMap<u32, u64>,
+    out: &mut Vec<Arc<str>>,
+) {
+    for chunk in records.chunks_exact(record_len) {
+        let number = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        if let Some(meta) = metas.get(&number) {
+            let known_ver = base_known
+                .get(&number)
+                .copied()
+                .unwrap_or(0)
+                .max(round_known.get(&number).copied().unwrap_or(0));
+            if known_ver < meta.version {
+                round_known.insert(number, meta.version);
+                out.push(meta.json.clone());
+            }
         }
     }
 }

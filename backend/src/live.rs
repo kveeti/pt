@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -17,9 +17,9 @@ use crate::protocol::{
     DETAIL_KIND, DETAIL_RECORD_BYTES, Info, MAX_DATAGRAM_BYTES, MAX_WANTED_LINE_BYTES,
     METERS_PER_DEGREE, OVERVIEW_KIND, OVERVIEW_RECORD_BYTES, PanelSnapshot, REGIONAL_OVERVIEW_ZOOM,
     RateLimiter, SnapshotPayload, Status, TILE_ZOOM, TRIP_TILE_ZOOM, VehicleMeta, VehicleMetas,
-    WIDE_OVERVIEW_KIND, WIDE_OVERVIEW_ZOOM, WIDE_WILDCARD, Wanted, collect_infos, detail_record,
-    info_json, overview_record, pack, panel_watch_key, read_bounded_line, render_panel, tile_of,
-    vehicles_json_line,
+    WIDE_OVERVIEW_KIND, WIDE_OVERVIEW_ZOOM, WIDE_WILDCARD, Wanted, collect_infos,
+    collect_infos_staged, detail_record, info_json, overview_record, pack, panel_watch_key,
+    read_bounded_line, render_panel, tile_of, vehicles_json_line,
 };
 use crate::realtime::{self, TripDescriptor, TripUpdate};
 use crate::tiles;
@@ -41,9 +41,10 @@ const MAX_CONCURRENT_SHAPE_STREAMS: usize = 8;
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const SHAPE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FUTURE_VEHICLE_SECONDS: i64 = 5 * 60;
+const MAX_STALE_VEHICLE_SECONDS: i64 = 2 * 60;
 const QUEUED_TICKS: usize = 32;
 const VEHICLE_KEEP: Duration = Duration::from_secs(2 * 60);
-const OVERVIEW_FRESH: Duration = Duration::from_secs(12);
+const OVERVIEW_FRESH: Duration = Duration::from_secs(30);
 const COUPLED_METERS: f64 = 500.0;
 const WIDE_OVERVIEW_FRESH: Duration = Duration::from_secs(45);
 const METRO_FRESH: Duration = Duration::from_secs(30);
@@ -61,6 +62,7 @@ const WANTED_RATE_PER_SEC: f64 = 12.0;
 
 pub enum Input {
     Vehicle(Vehicle),
+    Vehicles(Vec<Vehicle>),
     StopEvent {
         city: &'static str,
         trip: TripDescriptor,
@@ -81,19 +83,123 @@ pub enum Input {
     TrainSnapshot(Vec<Train>),
     TrainLocation(TrainLocation),
     Join(oneshot::Sender<Joined>),
-    Snapshot {
-        ids: Vec<String>,
-        tiles: Vec<String>,
-        reply: oneshot::Sender<SnapshotPayload>,
-    },
 }
 
 type TileDatagrams = HashMap<String, Vec<Vec<u8>>>;
 type TileRecords = HashMap<String, Vec<u8>>;
 
+struct DetailEntry {
+    id: String,
+    mode: String,
+    detail_tile: String,
+    seen_at: Instant,
+    last_detail: Vec<u8>,
+    meta: VehicleMeta,
+}
+
+struct ChangedTrip {
+    trip: TripIndex,
+    live: Arc<LiveTrip>,
+    seq: u64,
+    tiles: Vec<(u32, u32)>,
+}
+
+struct RemovedTrip {
+    trip: TripIndex,
+    seq: u64,
+    tiles: Vec<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct DetailIndex {
+    entries: HashMap<u32, DetailEntry>,
+    by_id: HashMap<String, u32>,
+    by_tile: HashMap<String, HashSet<u32>>,
+}
+
+impl DetailIndex {
+    fn upsert(&mut self, number: u32, entry: DetailEntry) {
+        if let Some(prev) = self.entries.get(&number) {
+            if prev.detail_tile != entry.detail_tile
+                && let Some(tile_set) = self.by_tile.get_mut(&prev.detail_tile)
+            {
+                tile_set.remove(&number);
+                if tile_set.is_empty() {
+                    self.by_tile.remove(&prev.detail_tile);
+                }
+            }
+            if prev.id != entry.id {
+                self.by_id.remove(&prev.id);
+            }
+        }
+        self.by_id.insert(entry.id.clone(), number);
+        self.by_tile
+            .entry(entry.detail_tile.clone())
+            .or_default()
+            .insert(number);
+        self.entries.insert(number, entry);
+    }
+
+    fn remove(&mut self, number: u32) {
+        if let Some(removed) = self.entries.remove(&number) {
+            if self.by_id.get(&removed.id) == Some(&number) {
+                self.by_id.remove(&removed.id);
+            }
+            if let Some(tile_set) = self.by_tile.get_mut(&removed.detail_tile) {
+                tile_set.remove(&number);
+                if tile_set.is_empty() {
+                    self.by_tile.remove(&removed.detail_tile);
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self, ids: &[String], tiles: &[String]) -> SnapshotPayload {
+        let mut included = HashSet::new();
+        let mut records = Vec::new();
+        let mut metas = Vec::new();
+        let mut push_entry = |number: u32, entry: &DetailEntry| {
+            if !included.insert(number) {
+                return;
+            }
+            if !entry.last_detail.is_empty() {
+                records.push(entry.last_detail.clone());
+            }
+            metas.push((number, entry.meta.clone()));
+        };
+        for id in ids {
+            if let Some(&number) = self.by_id.get(id)
+                && let Some(entry) = self.entries.get(&number)
+            {
+                push_entry(number, entry);
+            }
+        }
+        if !tiles.is_empty() {
+            let now = Instant::now();
+            for tile in tiles {
+                let Some(numbers) = self.by_tile.get(tile) else {
+                    continue;
+                };
+                for &number in numbers {
+                    let Some(entry) = self.entries.get(&number) else {
+                        continue;
+                    };
+                    if !is_mode_fresh(&entry.mode, entry.seen_at, now, OVERVIEW_FRESH) {
+                        continue;
+                    }
+                    push_entry(number, entry);
+                }
+            }
+        }
+        (pack(DETAIL_KIND, records.into_iter()), metas)
+    }
+}
+
 pub struct Joined {
     ticks: broadcast::Receiver<Arc<Tick>>,
-    panel_snapshot: Arc<PanelSnapshot>,
+    panel_state: Arc<RwLock<PanelSnapshot>>,
+    detail_index: Arc<RwLock<DetailIndex>>,
+    alerts: Arc<Alerts>,
     regional_overview: Arc<TileRecords>,
     wide_overview: Arc<TileRecords>,
     vehicle_metas: Arc<VehicleMetas>,
@@ -111,6 +217,7 @@ struct TrackedVehicle {
     lon: f64,
     lat: f64,
     speed: Option<f64>,
+    heading: Option<f64>,
     time: u64,
     seen_at: Instant,
     last_detail: Vec<u8>,
@@ -122,11 +229,11 @@ pub struct Tick {
     regional_updated: bool,
     wide_updated: bool,
     panel_updated: bool,
+    alerts: Arc<Alerts>,
     regional_overview: Arc<TileRecords>,
     wide_overview: Arc<TileRecords>,
     details: TileDatagrams,
     vehicle_details: HashMap<String, (String, Vec<u8>)>,
-    panel_snapshot: Arc<PanelSnapshot>,
 }
 
 struct Live {
@@ -135,6 +242,9 @@ struct Live {
     numbers: HashMap<String, u32>,
     next_number: u32,
     vehicles: HashMap<u32, TrackedVehicle>,
+    detail_dirty_upserts: HashSet<u32>,
+    detail_dirty_removals: Vec<u32>,
+    detail_index: Arc<RwLock<DetailIndex>>,
     metro_trips: HashMap<TripIndex, u32>,
     info_seq: u64,
     infos_dirty: bool,
@@ -148,7 +258,7 @@ struct Live {
     panel_reset_dirty: bool,
     panel_dirty_trips: HashSet<TripIndex>,
     trip_tiles_cache: HashMap<TripIndex, Vec<(u32, u32)>>,
-    panel_snapshot: Arc<PanelSnapshot>,
+    panel_state: Arc<RwLock<PanelSnapshot>>,
     feed_alerts: BTreeMap<&'static str, Vec<FeedAlert>>,
     alerts: Arc<Alerts>,
     vehicle_counts: HashMap<(String, String, &'static str), u64>,
@@ -162,6 +272,8 @@ impl Live {
     fn remove_vehicle(&mut self, number: u32) {
         if let Some(removed) = self.vehicles.remove(&number) {
             self.vehicle_details.remove(&removed.id);
+            self.detail_dirty_upserts.remove(&number);
+            self.detail_dirty_removals.push(number);
             self.infos_dirty = true;
             if let Some(old_trip) = removed.trip {
                 self.panel_dirty_trips.insert(old_trip);
@@ -187,6 +299,10 @@ impl Live {
             reject_position("future");
             return;
         }
+        if vehicle_time < wall_now - MAX_STALE_VEHICLE_SECONDS {
+            reject_position("stale");
+            return;
+        }
         let number = match self.numbers.get(&vehicle.id) {
             Some(number) => *number,
             None => {
@@ -205,23 +321,30 @@ impl Live {
             return;
         }
         let mut vehicle_time = vehicle_time;
-        if vehicle.is_dead_reckoned
-            && let Some(previous) = previous
-            && let Ok(previous_time) = i64::try_from(previous.time)
-        {
-            vehicle.lat = previous.lat;
-            vehicle.lon = previous.lon;
-            vehicle.time = previous.time;
-            vehicle.speed = previous.speed;
-            vehicle.heading = None;
-            vehicle_time = previous_time;
-        }
-
         let timetable = &self.network.timetable;
         let trip = vehicle
             .trip
             .as_ref()
             .and_then(|trip| timetable.find(&vehicle.city, trip, vehicle_time));
+        if vehicle.route.is_empty() || vehicle.mode.is_empty() {
+            let resolved = trip
+                .map(|trip| timetable.trip_route_info(trip))
+                .or_else(|| {
+                    let route_id = vehicle.trip.as_ref()?.route_id.as_deref()?;
+                    timetable.route_info(&vehicle.city, route_id)
+                });
+            if let Some((route, mode)) = resolved {
+                if vehicle.route.is_empty() {
+                    vehicle.route = route.to_string();
+                }
+                if vehicle.mode.is_empty() {
+                    vehicle.mode = mode.as_str().to_string();
+                }
+            }
+            if vehicle.mode.is_empty() {
+                vehicle.mode = "bus".to_string();
+            }
+        }
         let has_trip_id = vehicle
             .trip
             .as_ref()
@@ -241,7 +364,7 @@ impl Live {
             ))
         });
         let pattern = trip.and_then(|trip| timetable.pattern(trip));
-        let located = self.network.locate(
+        let (mut located, trip_offset) = self.network.locate(
             pattern.map(|pattern| &pattern.shape),
             route_key.as_deref(),
             vehicle.lon,
@@ -251,6 +374,21 @@ impl Live {
                 .and_then(|previous| previous.located.as_ref()),
             &vehicle.mode,
         );
+        if vehicle.is_dead_reckoned
+            && located.is_none()
+            && let Some(previous) = previous
+            && previous.trip == trip
+            && previous.located.is_some()
+            && let Ok(previous_time) = i64::try_from(previous.time)
+        {
+            vehicle.lat = previous.lat;
+            vehicle.lon = previous.lon;
+            vehicle.time = previous.time;
+            vehicle.speed = previous.speed;
+            vehicle.heading = None;
+            vehicle_time = previous_time;
+            located = previous.located.clone();
+        }
         let now = vehicle_time.max(wall_now);
         if let Some(trip) = trip {
             let stop_times = timetable.stop_times(trip);
@@ -410,12 +548,7 @@ impl Live {
                     .is_some_and(|first| now < first.departure());
                 let is_off_route = !is_before_start
                     && located.is_none()
-                    && pattern
-                        .and_then(|pattern| {
-                            self.network
-                                .offset(&pattern.shape, vehicle.lon, vehicle.lat)
-                        })
-                        .is_some_and(|offset| offset > OFF_ROUTE_METERS);
+                    && trip_offset.is_some_and(|offset| offset > OFF_ROUTE_METERS);
                 if has_ended || ends_at.is_some_and(|ends_at| now > ends_at + ENDED_AFTER_SECONDS) {
                     Status::Ended
                 } else if is_off_route {
@@ -426,29 +559,24 @@ impl Live {
             }
         };
 
-        let mut effective_is_at_stop = vehicle.is_at_stop;
-        let mut stop_distance: Option<f64> = None;
-        if matches!(vehicle.mode.as_str(), "train" | "metro")
+        let (effective_is_at_stop, stop_distance) = if matches!(vehicle.mode.as_str(), "train" | "metro")
             && let (Some(trip), Some(pattern), Some(cur_dist)) = (trip, pattern, distance)
         {
-            let tracked_trip = self.tracked.get(&trip);
-            let start_pos = tracked_trip.map_or(0, |t| t.passed_count());
-            for pos in start_pos..pattern.distances.len() {
-                if tracked_trip.is_some_and(|t| t.is_skipped(pos)) {
-                    continue;
-                }
-                let target_dist = pattern.distances[pos];
-                if tracked_trip.is_some_and(|t| t.is_arrived_at(pos)) {
-                    effective_is_at_stop = Some(true);
-                    stop_distance = Some(target_dist);
-                    break;
-                }
-                if target_dist >= cur_dist - 20.0 {
-                    stop_distance = Some(target_dist);
-                    break;
-                }
-            }
-        }
+            resolve_stop_target(
+                self.tracked.get(&trip),
+                &pattern.distances,
+                cur_dist,
+                vehicle.speed,
+                vehicle.is_at_stop,
+            )
+        } else {
+            (vehicle.is_at_stop, None)
+        };
+
+        let heading = vehicle
+            .heading
+            .filter(|h| h.is_finite())
+            .or_else(|| located.as_ref().and_then(|loc| self.network.heading_at(loc)));
 
         let detail = detail_record(
             number,
@@ -459,7 +587,7 @@ impl Live {
             vehicle.time,
             [
                 vehicle.speed,
-                vehicle.heading,
+                heading,
                 vehicle.acceleration,
                 distance,
                 stop_distance,
@@ -510,11 +638,13 @@ impl Live {
                 lon: vehicle.lon,
                 lat: vehicle.lat,
                 speed: vehicle.speed,
+                heading,
                 time: vehicle.time,
                 seen_at: Instant::now(),
                 last_detail: detail,
             },
         );
+        self.detail_dirty_upserts.insert(number);
     }
 
     fn record_stop_event(
@@ -702,69 +832,73 @@ impl Live {
                     },
                 ));
                 self.infos_dirty = true;
+                self.detail_dirty_upserts.insert(number);
             }
         }
-        self.panel_snapshot = Arc::new(PanelSnapshot {
-            network: self.network.clone(),
-            alerts: self.alerts.clone(),
-            ..PanelSnapshot::default()
-        });
+        {
+            let mut panel = self.panel_state.write().unwrap_or_else(|e| e.into_inner());
+            *panel = PanelSnapshot {
+                network: self.network.clone(),
+                alerts: self.alerts.clone(),
+                ..PanelSnapshot::default()
+            };
+        }
+        self.update_panel_snapshot_full();
     }
 
     fn join(&self) -> Joined {
         Joined {
             ticks: self.sender.subscribe(),
-            panel_snapshot: self.panel_snapshot.clone(),
+            panel_state: self.panel_state.clone(),
+            detail_index: self.detail_index.clone(),
+            alerts: self.alerts.clone(),
             regional_overview: self.regional_overview.clone(),
             wide_overview: self.wide_overview.clone(),
             vehicle_metas: self.vehicle_metas.clone(),
         }
     }
 
-    fn snapshot(&self, ids: &[String], tiles: &[String]) -> SnapshotPayload {
-        let mut included = HashSet::new();
-        let mut records = Vec::new();
-        let mut metas = Vec::new();
-        let mut push_vehicle = |number: u32, vehicle: &TrackedVehicle| {
-            if !included.insert(number) {
-                return;
-            }
-            if !vehicle.last_detail.is_empty() {
-                records.push(vehicle.last_detail.clone());
-            }
-            metas.push((
-                number,
-                VehicleMeta {
-                    version: vehicle.info_version,
-                    json: vehicle.info_json.clone(),
-                },
-            ));
-        };
-        for id in ids {
-            if let Some(&number) = self.numbers.get(id)
-                && let Some(vehicle) = self.vehicles.get(&number)
-            {
-                push_vehicle(number, vehicle);
+    fn flush_detail_index(&mut self) {
+        if self.detail_dirty_upserts.is_empty() && self.detail_dirty_removals.is_empty() {
+            return;
+        }
+        let removals = std::mem::take(&mut self.detail_dirty_removals);
+        let upserts: Vec<(u32, DetailEntry)> = self
+            .detail_dirty_upserts
+            .drain()
+            .filter_map(|number| {
+                let vehicle = self.vehicles.get(&number)?;
+                Some((
+                    number,
+                    DetailEntry {
+                        id: vehicle.id.clone(),
+                        mode: vehicle.info.mode.clone(),
+                        detail_tile: vehicle.detail_tile.clone(),
+                        seen_at: vehicle.seen_at,
+                        last_detail: vehicle.last_detail.clone(),
+                        meta: VehicleMeta {
+                            version: vehicle.info_version,
+                            json: vehicle.info_json.clone(),
+                        },
+                    },
+                ))
+            })
+            .collect();
+        let mut index = self.detail_index.write().unwrap_or_else(|e| e.into_inner());
+        for number in removals {
+            if !self.vehicles.contains_key(&number) {
+                index.remove(number);
             }
         }
-        if !tiles.is_empty() {
-            let now = Instant::now();
-            let wanted_tiles: HashSet<&str> = tiles.iter().map(String::as_str).collect();
-            for (&number, vehicle) in &self.vehicles {
-                if !is_vehicle_fresh(vehicle, now, WIDE_OVERVIEW_FRESH) {
-                    continue;
-                }
-                if wanted_tiles.contains(vehicle.detail_tile.as_str()) {
-                    push_vehicle(number, vehicle);
-                }
-            }
+        for (number, entry) in upserts {
+            index.upsert(number, entry);
         }
-        (pack(DETAIL_KIND, records.into_iter()), metas)
     }
 
-    fn build_panel_snapshot(&mut self) -> Arc<PanelSnapshot> {
+    fn update_panel_snapshot_full(&mut self) {
         let mut vehicles_by_trip: HashMap<TripIndex, &String> = HashMap::new();
-        let mut vehicle_trips: HashMap<String, TripIndex> = HashMap::new();
+        let mut vehicle_trips: HashMap<String, TripIndex> =
+            HashMap::with_capacity(self.vehicles.len());
         for vehicle in self.vehicles.values() {
             let Some(trip) = vehicle.trip else {
                 continue;
@@ -775,66 +909,90 @@ impl Live {
         }
         let now = Utc::now().timestamp();
         let timetable = &self.network.timetable;
-        let prev = &self.panel_snapshot;
-        let mut live_trips: HashMap<TripIndex, Arc<LiveTrip>> =
-            HashMap::with_capacity(self.tracked.len());
-        let mut trip_versions: HashMap<TripIndex, u64> =
-            HashMap::with_capacity(self.tracked.len());
-        let mut tile_versions = prev.tile_versions.clone();
 
-        for (&trip, tracked) in &self.tracked {
-            let vehicle = vehicles_by_trip.get(&trip).map(|id| (*id).clone());
-            let live = timetable.live_trip(trip, tracked, vehicle, now);
-            let is_unchanged = prev
-                .live_trips
-                .get(&trip)
-                .is_some_and(|old| **old == live);
-            if is_unchanged {
-                live_trips.insert(trip, prev.live_trips[&trip].clone());
-                trip_versions.insert(trip, prev.trip_versions.get(&trip).copied().unwrap_or(0));
-            } else {
-                self.panel_seq += 1;
-                let seq = self.panel_seq;
-                live_trips.insert(trip, Arc::new(live));
-                trip_versions.insert(trip, seq);
-                let trip_tiles = self.trip_tiles_cache.entry(trip).or_insert_with(|| {
-                    let mut list: Vec<(u32, u32)> = timetable
-                        .stop_positions(trip)
-                        .map(|[lon, lat]| tiles::tile_of(TRIP_TILE_ZOOM, lon, lat))
-                        .collect();
-                    list.sort_unstable();
-                    list.dedup();
-                    list
+        let mut changed_trips: Vec<ChangedTrip> = Vec::new();
+        let mut removed_trips: Vec<RemovedTrip> = Vec::new();
+        let mut panel_seq = self.panel_seq;
+        {
+            let prev = self.panel_state.read().unwrap_or_else(|e| e.into_inner());
+            for (&trip, tracked) in &self.tracked {
+                let vehicle = vehicles_by_trip.get(&trip).map(|id| (*id).clone());
+                let stop_times = timetable.stop_times(trip);
+                if vehicle.is_none()
+                    && tracked.has_ended(stop_times)
+                    && let Some(old) = prev.live_trips.get(&trip)
+                    && old.vehicle.is_none()
+                    && old.passed_count >= stop_times.len()
+                    && old.is_canceled == tracked.is_canceled
+                    && old.tracks == tracked.tracks
+                {
+                    continue;
+                }
+                let live = timetable.live_trip(trip, tracked, vehicle, now);
+                if prev.live_trips.get(&trip).is_some_and(|old| **old == live) {
+                    continue;
+                }
+                panel_seq += 1;
+                let trip_tiles = self
+                    .trip_tiles_cache
+                    .entry(trip)
+                    .or_insert_with(|| {
+                        let mut list: Vec<(u32, u32)> = timetable
+                            .stop_positions(trip)
+                            .map(|[lon, lat]| tiles::tile_of(TRIP_TILE_ZOOM, lon, lat))
+                            .collect();
+                        list.sort_unstable();
+                        list.dedup();
+                        list
+                    })
+                    .clone();
+                changed_trips.push(ChangedTrip {
+                    trip,
+                    live: Arc::new(live),
+                    seq: panel_seq,
+                    tiles: trip_tiles,
                 });
-                for &tile in trip_tiles.iter() {
-                    tile_versions.insert(tile, seq);
+            }
+            for &old_trip in prev.live_trips.keys() {
+                if !self.tracked.contains_key(&old_trip) {
+                    panel_seq += 1;
+                    let trip_tiles = self
+                        .trip_tiles_cache
+                        .remove(&old_trip)
+                        .unwrap_or_default();
+                    removed_trips.push(RemovedTrip {
+                        trip: old_trip,
+                        seq: panel_seq,
+                        tiles: trip_tiles,
+                    });
                 }
             }
         }
-        for &old_trip in prev.live_trips.keys() {
-            if !live_trips.contains_key(&old_trip) {
-                self.panel_seq += 1;
-                let seq = self.panel_seq;
-                if let Some(trip_tiles) = self.trip_tiles_cache.remove(&old_trip) {
-                    for tile in trip_tiles {
-                        tile_versions.insert(tile, seq);
-                    }
-                }
+        self.panel_seq = panel_seq;
+
+        let mut panel = self.panel_state.write().unwrap_or_else(|e| e.into_inner());
+        panel.network = self.network.clone();
+        panel.alerts = self.alerts.clone();
+        panel.vehicle_trips = vehicle_trips;
+        for change in changed_trips {
+            panel.live_trips.insert(change.trip, change.live);
+            panel.trip_versions.insert(change.trip, change.seq);
+            for tile in change.tiles {
+                panel.tile_versions.insert(tile, change.seq);
             }
         }
-        Arc::new(PanelSnapshot {
-            network: self.network.clone(),
-            live_trips,
-            tile_versions,
-            trip_versions,
-            vehicle_trips,
-            alerts: self.alerts.clone(),
-        })
+        for removed in removed_trips {
+            panel.live_trips.remove(&removed.trip);
+            panel.trip_versions.remove(&removed.trip);
+            for tile in removed.tiles {
+                panel.tile_versions.insert(tile, removed.seq);
+            }
+        }
     }
 
-    fn apply_dirty_panel_snapshot(&mut self) -> Option<Arc<PanelSnapshot>> {
+    fn apply_dirty_panel_snapshot(&mut self) -> bool {
         if self.panel_dirty_trips.is_empty() {
-            return None;
+            return false;
         }
         let dirty: Vec<TripIndex> = self.panel_dirty_trips.drain().collect();
         let mut vehicles_by_trip: HashMap<TripIndex, &String> = HashMap::new();
@@ -850,55 +1008,59 @@ impl Live {
         }
         let now = Utc::now().timestamp();
         let timetable = &self.network.timetable;
-        let prev = &self.panel_snapshot;
-        let mut live_trips = prev.live_trips.clone();
-        let mut trip_versions = prev.trip_versions.clone();
-        let mut tile_versions = prev.tile_versions.clone();
-        let vehicles_changed = vehicle_trips != prev.vehicle_trips;
-        let mut any_changed = vehicles_changed;
 
-        for trip in dirty {
-            let Some(tracked) = self.tracked.get(&trip) else {
-                continue;
-            };
-            let vehicle = vehicles_by_trip.get(&trip).map(|id| (*id).clone());
-            let live = timetable.live_trip(trip, tracked, vehicle, now);
-            let is_unchanged = prev
-                .live_trips
-                .get(&trip)
-                .is_some_and(|old| **old == live);
-            if is_unchanged {
-                continue;
-            }
-            any_changed = true;
-            self.panel_seq += 1;
-            let seq = self.panel_seq;
-            live_trips.insert(trip, Arc::new(live));
-            trip_versions.insert(trip, seq);
-            let trip_tiles = self.trip_tiles_cache.entry(trip).or_insert_with(|| {
-                let mut list: Vec<(u32, u32)> = timetable
-                    .stop_positions(trip)
-                    .map(|[lon, lat]| tiles::tile_of(TRIP_TILE_ZOOM, lon, lat))
-                    .collect();
-                list.sort_unstable();
-                list.dedup();
-                list
-            });
-            for &tile in trip_tiles.iter() {
-                tile_versions.insert(tile, seq);
+        let mut changed_trips: Vec<ChangedTrip> = Vec::new();
+        let mut panel_seq = self.panel_seq;
+        let is_vehicles_changed;
+        {
+            let prev = self.panel_state.read().unwrap_or_else(|e| e.into_inner());
+            is_vehicles_changed = vehicle_trips != prev.vehicle_trips;
+            for trip in dirty {
+                let Some(tracked) = self.tracked.get(&trip) else {
+                    continue;
+                };
+                let vehicle = vehicles_by_trip.get(&trip).map(|id| (*id).clone());
+                let live = timetable.live_trip(trip, tracked, vehicle, now);
+                if prev.live_trips.get(&trip).is_some_and(|old| **old == live) {
+                    continue;
+                }
+                panel_seq += 1;
+                let trip_tiles = self
+                    .trip_tiles_cache
+                    .entry(trip)
+                    .or_insert_with(|| {
+                        let mut list: Vec<(u32, u32)> = timetable
+                            .stop_positions(trip)
+                            .map(|[lon, lat]| tiles::tile_of(TRIP_TILE_ZOOM, lon, lat))
+                            .collect();
+                        list.sort_unstable();
+                        list.dedup();
+                        list
+                    })
+                    .clone();
+                changed_trips.push(ChangedTrip {
+                    trip,
+                    live: Arc::new(live),
+                    seq: panel_seq,
+                    tiles: trip_tiles,
+                });
             }
         }
-        if !any_changed {
-            return None;
+        if !is_vehicles_changed && changed_trips.is_empty() {
+            return false;
         }
-        Some(Arc::new(PanelSnapshot {
-            network: self.network.clone(),
-            live_trips,
-            tile_versions,
-            trip_versions,
-            vehicle_trips,
-            alerts: self.alerts.clone(),
-        }))
+        self.panel_seq = panel_seq;
+
+        let mut panel = self.panel_state.write().unwrap_or_else(|e| e.into_inner());
+        panel.vehicle_trips = vehicle_trips;
+        for change in changed_trips {
+            panel.live_trips.insert(change.trip, change.live);
+            panel.trip_versions.insert(change.trip, change.seq);
+            for tile in change.tiles {
+                panel.tile_versions.insert(tile, change.seq);
+            }
+        }
+        true
     }
 
     fn record_counts(&mut self) {
@@ -935,18 +1097,21 @@ impl Live {
         self.tick += 1;
         let now = Instant::now();
         let before_count = self.vehicles.len();
-        self.vehicles.retain(|_, vehicle| {
-            let keep = now - vehicle.seen_at < VEHICLE_KEEP;
-            if !keep
-                && let Some(trip) = vehicle.trip
-            {
-                self.panel_dirty_trips.insert(trip);
+        self.vehicles.retain(|&number, vehicle| {
+            let keep = now.saturating_duration_since(vehicle.seen_at) < VEHICLE_KEEP;
+            if !keep {
+                self.detail_dirty_upserts.remove(&number);
+                self.detail_dirty_removals.push(number);
+                if let Some(trip) = vehicle.trip {
+                    self.panel_dirty_trips.insert(trip);
+                }
             }
             keep
         });
         if self.vehicles.len() != before_count {
             self.infos_dirty = true;
         }
+        self.flush_detail_index();
         if self.tick.is_multiple_of(ALERT_CHECK_TICKS)
             && self.alerts.is_outdated(Utc::now().timestamp())
         {
@@ -975,13 +1140,12 @@ impl Live {
         let panel_updated = if self.panel_reset_dirty || self.tick.is_multiple_of(TRIP_TICKS) {
             self.panel_reset_dirty = false;
             self.panel_dirty_trips.clear();
-            self.panel_snapshot = self.build_panel_snapshot();
+            self.update_panel_snapshot_full();
             METRICS
                 .live_panel_rebuilds
                 .add(1, &[KeyValue::new("kind", "full")]);
             true
-        } else if let Some(snapshot) = self.apply_dirty_panel_snapshot() {
-            self.panel_snapshot = snapshot;
+        } else if self.apply_dirty_panel_snapshot() {
             METRICS
                 .live_panel_rebuilds
                 .add(1, &[KeyValue::new("kind", "incremental")]);
@@ -1015,6 +1179,7 @@ impl Live {
             regional_updated,
             wide_updated,
             panel_updated,
+            alerts: self.alerts.clone(),
             regional_overview: self.regional_overview.clone(),
             wide_overview: self.wide_overview.clone(),
             details: std::mem::take(&mut self.details)
@@ -1022,10 +1187,38 @@ impl Live {
                 .map(|(tile, records)| (tile, pack(DETAIL_KIND, records.into_iter())))
                 .collect(),
             vehicle_details: std::mem::take(&mut self.vehicle_details),
-            panel_snapshot: self.panel_snapshot.clone(),
         };
         let _ = self.sender.send(Arc::new(tick));
     }
+}
+
+fn resolve_stop_target(
+    tracked_trip: Option<&TrackedTrip>,
+    pattern_distances: &[f64],
+    cur_dist: f64,
+    speed: Option<f64>,
+    is_at_stop: Option<bool>,
+) -> (Option<bool>, Option<f64>) {
+    let start_pos = tracked_trip.map_or(0, |t| t.passed_count());
+    for (pos, &target_dist) in pattern_distances.iter().enumerate().skip(start_pos) {
+        if tracked_trip.is_some_and(|t| t.is_skipped(pos)) {
+            continue;
+        }
+        if tracked_trip.is_some_and(|t| t.is_arrived_at(pos)) {
+            let is_near_and_slow =
+                (cur_dist - target_dist).abs() <= 150.0 && speed.is_none_or(|s| s < 2.0);
+            if is_near_and_slow {
+                return (Some(true), Some(target_dist));
+            }
+            if target_dist < cur_dist - 20.0 {
+                continue;
+            }
+        }
+        if target_dist >= cur_dist - 20.0 {
+            return (is_at_stop, Some(target_dist));
+        }
+    }
+    (is_at_stop, None)
 }
 
 fn reject_position(reason: &'static str) {
@@ -1033,13 +1226,17 @@ fn reject_position(reason: &'static str) {
         .live_rejected_positions
         .add(1, &[KeyValue::new("reason", reason)]);
 }
-fn is_vehicle_fresh(vehicle: &TrackedVehicle, now: Instant, default_fresh: Duration) -> bool {
-    let limit = match vehicle.info.mode.as_str() {
+fn is_mode_fresh(mode: &str, seen_at: Instant, now: Instant, default_fresh: Duration) -> bool {
+    let limit = match mode {
         "train" => TRAIN_FRESH.max(default_fresh),
         "metro" => METRO_FRESH.max(default_fresh),
         _ => default_fresh,
     };
-    now.saturating_duration_since(vehicle.seen_at) < limit
+    now.saturating_duration_since(seen_at) < limit
+}
+
+fn is_vehicle_fresh(vehicle: &TrackedVehicle, now: Instant, default_fresh: Duration) -> bool {
+    is_mode_fresh(&vehicle.info.mode, vehicle.seen_at, now, default_fresh)
 }
 
 fn build_regional_overview(
@@ -1062,6 +1259,7 @@ fn build_regional_overview(
                 vehicle.time,
                 distance,
                 vehicle.speed,
+                vehicle.heading,
             ));
     }
     by_tile
@@ -1102,6 +1300,7 @@ fn build_wide_overview(vehicles: &HashMap<u32, TrackedVehicle>, now: Instant) ->
                 vehicle.time,
                 distance,
                 vehicle.speed,
+                vehicle.heading,
             ));
     }
     by_tile
@@ -1115,11 +1314,14 @@ async fn serve_shape_batch(
     let mut request = Vec::new();
     tokio::time::timeout(
         SHAPE_READ_TIMEOUT,
-        recv.take(MAX_SHAPE_REQUEST_BYTES as u64)
+        recv.take((MAX_SHAPE_REQUEST_BYTES + 1) as u64)
             .read_to_end(&mut request),
     )
     .await
     .map_err(|_| anyhow::anyhow!("shape batch read timed out"))??;
+    if request.len() > MAX_SHAPE_REQUEST_BYTES {
+        anyhow::bail!("shape batch request exceeds {MAX_SHAPE_REQUEST_BYTES} byte limit");
+    }
     let text = std::str::from_utf8(&request)?;
     let (out, found, missing) = {
         let net = network.borrow().clone();
@@ -1204,6 +1406,7 @@ async fn write_control_line(stream: &mut SendStream, bytes: &[u8]) -> anyhow::Re
 struct OverviewRound {
     infos: Vec<Arc<str>>,
     records: Vec<u8>,
+    staged_known: HashMap<u32, u64>,
 }
 
 impl OverviewRound {
@@ -1211,12 +1414,29 @@ impl OverviewRound {
         Self {
             infos: Vec::new(),
             records: vec![kind],
+            staged_known: HashMap::new(),
         }
     }
 
-    fn add(&mut self, records: &[u8], metas: &VehicleMetas, known: &mut HashMap<u32, u64>) {
-        collect_infos(records, OVERVIEW_RECORD_BYTES, metas, known, &mut self.infos);
+    fn add(&mut self, records: &[u8], metas: &VehicleMetas, base_known: &HashMap<u32, u64>) {
+        collect_infos_staged(
+            records,
+            OVERVIEW_RECORD_BYTES,
+            metas,
+            base_known,
+            &mut self.staged_known,
+            &mut self.infos,
+        );
         self.records.extend_from_slice(records);
+    }
+
+    fn commit_known(self, known: &mut HashMap<u32, u64>) {
+        for (number, version) in self.staged_known {
+            known
+                .entry(number)
+                .and_modify(|existing| *existing = (*existing).max(version))
+                .or_insert(version);
+        }
     }
 
     async fn send(&self, connection: &Connection) -> anyhow::Result<()> {
@@ -1246,15 +1466,16 @@ impl OverviewRound {
 fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Result<()> {
     let max_size = connection.max_datagram_size().unwrap_or(MAX_DATAGRAM_BYTES);
     if datagram.len() <= max_size {
-        METRICS.client_datagrams_sent.add(1, &[]);
-        METRICS.client_bytes_sent.add(
-            datagram.len() as u64,
-            &[KeyValue::new("transport", "datagram")],
-        );
         return match connection.send_datagram(datagram) {
-            Ok(()) | Err(SendDatagramError::TooLarge) | Err(SendDatagramError::UnsupportedByPeer) => {
+            Ok(()) => {
+                METRICS.client_datagrams_sent.add(1, &[]);
+                METRICS.client_bytes_sent.add(
+                    datagram.len() as u64,
+                    &[KeyValue::new("transport", "datagram")],
+                );
                 Ok(())
             }
+            Err(SendDatagramError::TooLarge) | Err(SendDatagramError::UnsupportedByPeer) => Ok(()),
             Err(error) => Err(error.into()),
         };
     }
@@ -1262,6 +1483,7 @@ fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Resul
         return Ok(());
     }
     let kind = datagram[0];
+    debug_assert_eq!(kind, DETAIL_KIND);
     let max_records = max_size.saturating_sub(1) / DETAIL_RECORD_BYTES;
     if max_records == 0 {
         return Ok(());
@@ -1271,13 +1493,15 @@ fn send_datagram_safe(connection: &Connection, datagram: &[u8]) -> anyhow::Resul
         let mut piece = Vec::with_capacity(1 + chunk.len());
         piece.push(kind);
         piece.extend_from_slice(chunk);
-        METRICS.client_datagrams_sent.add(1, &[]);
-        METRICS.client_bytes_sent.add(
-            piece.len() as u64,
-            &[KeyValue::new("transport", "datagram")],
-        );
         match connection.send_datagram(&piece) {
-            Ok(()) | Err(SendDatagramError::TooLarge) | Err(SendDatagramError::UnsupportedByPeer) => {}
+            Ok(()) => {
+                METRICS.client_datagrams_sent.add(1, &[]);
+                METRICS.client_bytes_sent.add(
+                    piece.len() as u64,
+                    &[KeyValue::new("transport", "datagram")],
+                );
+            }
+            Err(SendDatagramError::TooLarge) | Err(SendDatagramError::UnsupportedByPeer) => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -1294,10 +1518,12 @@ pub async fn run(
     unmatched: mpsc::UnboundedSender<String>,
 ) {
     let initial_network = network.borrow_and_update().clone();
-    let initial_panel = Arc::new(PanelSnapshot {
+    let initial_alerts = Arc::new(Alerts::default());
+    let initial_panel = Arc::new(RwLock::new(PanelSnapshot {
         network: initial_network.clone(),
+        alerts: initial_alerts.clone(),
         ..PanelSnapshot::default()
-    });
+    }));
     let mut live = Live {
         network: initial_network,
         tracked: HashMap::new(),
@@ -1305,6 +1531,9 @@ pub async fn run(
         next_number: 0,
         metro_trips: HashMap::new(),
         vehicles: HashMap::new(),
+        detail_dirty_upserts: HashSet::new(),
+        detail_dirty_removals: Vec::new(),
+        detail_index: Arc::new(RwLock::new(DetailIndex::default())),
         info_seq: 0,
         infos_dirty: false,
         info_updates: Vec::new(),
@@ -1318,8 +1547,8 @@ pub async fn run(
         panel_dirty_trips: HashSet::new(),
         trip_tiles_cache: HashMap::new(),
         feed_alerts: BTreeMap::new(),
-        alerts: initial_panel.alerts.clone(),
-        panel_snapshot: initial_panel,
+        alerts: initial_alerts,
+        panel_state: initial_panel,
         vehicle_counts: HashMap::new(),
         tick: 0,
         sender: broadcast::channel(QUEUED_TICKS).0,
@@ -1352,6 +1581,11 @@ pub async fn run(
             input = inputs.recv() => match input {
                 None => break,
                 Some(Input::Vehicle(vehicle)) => live.see(vehicle),
+                Some(Input::Vehicles(vehicles)) => {
+                    for vehicle in vehicles {
+                        live.see(vehicle);
+                    }
+                }
                 Some(Input::StopEvent {
                     city,
                     trip,
@@ -1376,9 +1610,6 @@ pub async fn run(
                 Some(Input::Join(reply)) => {
                     let _ = reply.send(live.join());
                 }
-                Some(Input::Snapshot { ids, tiles, reply }) => {
-                    let _ = reply.send(live.snapshot(&ids, &tiles));
-                }
             },
         }
     }
@@ -1390,20 +1621,33 @@ async fn join(inputs: &mpsc::UnboundedSender<Input>) -> anyhow::Result<Joined> {
     Ok(joined.await?)
 }
 
-async fn snapshot(
-    inputs: &mpsc::UnboundedSender<Input>,
-    ids: Vec<String>,
-    tiles: Vec<String>,
-) -> anyhow::Result<SnapshotPayload> {
-    let (reply, snapshot) = oneshot::channel();
-    inputs.send(Input::Snapshot { ids, tiles, reply })?;
-    Ok(snapshot.await?)
+fn render_panel_if_changed(
+    panel: &crate::protocol::WantedPanel,
+    panel_state: &RwLock<PanelSnapshot>,
+    last_watch: &mut Option<u64>,
+    last_hash: &mut Option<u64>,
+    is_forced: bool,
+) -> Option<String> {
+    let now = Utc::now().timestamp();
+    let snapshot = panel_state.read().unwrap_or_else(|e| e.into_inner());
+    let watch = panel_watch_key(panel, &snapshot, now);
+    if !is_forced && *last_watch == Some(watch) {
+        return None;
+    }
+    *last_watch = Some(watch);
+    let (hash, line) = render_panel(panel, &snapshot, now);
+    if !is_forced && *last_hash == Some(hash) {
+        return None;
+    }
+    *last_hash = Some(hash);
+    Some(line)
 }
 
 pub async fn serve(
     connection: Connection,
     inputs: mpsc::UnboundedSender<Input>,
     network: watch::Receiver<Arc<Network>>,
+    mut feeds: watch::Receiver<Arc<str>>,
 ) -> anyhow::Result<()> {
     let (mut stream, requests) = tokio::time::timeout(STREAM_IO_TIMEOUT, connection.accept_bi())
         .await
@@ -1414,7 +1658,9 @@ pub async fn serve(
     let shape_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_SHAPE_STREAMS));
     let Joined {
         mut ticks,
-        mut panel_snapshot,
+        panel_state,
+        detail_index,
+        alerts: initial_alerts,
         mut regional_overview,
         mut wide_overview,
         mut vehicle_metas,
@@ -1425,11 +1671,21 @@ pub async fn serve(
     let mut last_panel_watch: Option<u64> = None;
     let mut last_panel_hash: Option<u64> = None;
     let mut tick_count: u64 = 0;
-    let mut sent_alerts = panel_snapshot.alerts.clone();
+    let mut sent_alerts = initial_alerts;
     write_control_line(&mut stream, sent_alerts.line.as_bytes()).await?;
+    let initial_feeds = feeds.borrow_and_update().clone();
+    write_control_line(&mut stream, initial_feeds.as_bytes()).await?;
+    let mut is_feeds_open = true;
 
     loop {
         tokio::select! {
+            changed = feeds.changed(), if is_feeds_open => match changed {
+                Ok(()) => {
+                    let line = feeds.borrow_and_update().clone();
+                    write_control_line(&mut stream, line.as_bytes()).await?;
+                }
+                Err(_) => is_feeds_open = false,
+            },
             bi = connection.accept_bi() => {
                 let (send, recv) = bi?;
                 let Ok(permit) = shape_limit.clone().try_acquire_owned() else {
@@ -1454,24 +1710,6 @@ pub async fn serve(
                 let panel_changed = request.panel != wanted.panel;
 
                 let mut pending_infos: Vec<Arc<str>> = Vec::new();
-                let mut regional = OverviewRound::new(OVERVIEW_KIND);
-                let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
-                if request.overview.contains(WIDE_WILDCARD)
-                    && !wanted.overview.contains(WIDE_WILDCARD)
-                {
-                    for records in wide_overview.values() {
-                        wide.add(records, &vehicle_metas, &mut known_infos);
-                    }
-                }
-                for tile in request.overview.difference(&wanted.overview) {
-                    if let Some(records) = regional_overview.get(tile) {
-                        regional.add(records, &vehicle_metas, &mut known_infos);
-                    }
-                    if let Some(records) = wide_overview.get(tile) {
-                        wide.add(records, &vehicle_metas, &mut known_infos);
-                    }
-                }
-
                 let added_vehicles: Vec<String> = request
                     .vehicles
                     .difference(&wanted.vehicles)
@@ -1483,7 +1721,10 @@ pub async fn serve(
                     .cloned()
                     .collect();
                 let snapshot_datagrams = if !added_vehicles.is_empty() || !added_tiles.is_empty() {
-                    let (datagrams, metas) = snapshot(&inputs, added_vehicles, added_tiles).await?;
+                    let (datagrams, metas) = {
+                        let index = detail_index.read().unwrap_or_else(|e| e.into_inner());
+                        index.snapshot(&added_vehicles, &added_tiles)
+                    };
                     for (number, meta) in metas {
                         if known_infos.get(&number).copied().unwrap_or(0) < meta.version {
                             known_infos.insert(number, meta.version);
@@ -1495,6 +1736,24 @@ pub async fn serve(
                     Vec::new()
                 };
 
+                let mut regional = OverviewRound::new(OVERVIEW_KIND);
+                let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
+                if request.overview.contains(WIDE_WILDCARD)
+                    && !wanted.overview.contains(WIDE_WILDCARD)
+                {
+                    for records in wide_overview.values() {
+                        wide.add(records, &vehicle_metas, &known_infos);
+                    }
+                }
+                for tile in request.overview.difference(&wanted.overview) {
+                    if let Some(records) = regional_overview.get(tile) {
+                        regional.add(records, &vehicle_metas, &known_infos);
+                    }
+                    if let Some(records) = wide_overview.get(tile) {
+                        wide.add(records, &vehicle_metas, &known_infos);
+                    }
+                }
+
                 if !pending_infos.is_empty() || !has_sent_vehicles {
                     has_sent_vehicles = true;
                     let vehicles_line = vehicles_json_line(&pending_infos);
@@ -1502,6 +1761,8 @@ pub async fn serve(
                 }
                 regional.send(&connection).await?;
                 wide.send(&connection).await?;
+                regional.commit_known(&mut known_infos);
+                wide.commit_known(&mut known_infos);
                 for datagram in &snapshot_datagrams {
                     send_datagram_safe(&connection, datagram)?;
                 }
@@ -1509,12 +1770,15 @@ pub async fn serve(
                 if panel_changed {
                     last_panel_watch = None;
                     last_panel_hash = None;
-                    if let Some(panel) = &wanted.panel {
-                        let now = Utc::now().timestamp();
-                        let watch = panel_watch_key(panel, &panel_snapshot, now);
-                        let (hash, line) = render_panel(panel, &panel_snapshot, now);
-                        last_panel_watch = Some(watch);
-                        last_panel_hash = Some(hash);
+                    if let Some(panel) = &wanted.panel
+                        && let Some(line) = render_panel_if_changed(
+                            panel,
+                            &panel_state,
+                            &mut last_panel_watch,
+                            &mut last_panel_hash,
+                            true,
+                        )
+                    {
                         write_control_line(&mut stream, line.as_bytes()).await?;
                     }
                 }
@@ -1539,17 +1803,17 @@ pub async fn serve(
                         let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
                         if wanted.overview.contains(WIDE_WILDCARD) {
                             for records in joined.wide_overview.values() {
-                                wide.add(records, &joined.vehicle_metas, &mut known_infos);
+                                wide.add(records, &joined.vehicle_metas, &known_infos);
                             }
                         }
                         for tile in &wanted.overview {
                             if let Some(records) = joined.regional_overview.get(tile) {
-                                regional.add(records, &joined.vehicle_metas, &mut known_infos);
+                                regional.add(records, &joined.vehicle_metas, &known_infos);
                             }
                             if !wanted.overview.contains(WIDE_WILDCARD)
                                 && let Some(records) = joined.wide_overview.get(tile)
                             {
-                                wide.add(records, &joined.vehicle_metas, &mut known_infos);
+                                wide.add(records, &joined.vehicle_metas, &known_infos);
                             }
                         }
                         if !pending_infos.is_empty() {
@@ -1558,31 +1822,30 @@ pub async fn serve(
                         }
                         regional.send(&connection).await?;
                         wide.send(&connection).await?;
+                        regional.commit_known(&mut known_infos);
+                        wide.commit_known(&mut known_infos);
                         (
                             ticks,
-                            panel_snapshot,
                             regional_overview,
                             wide_overview,
                             vehicle_metas,
                         ) = (
                             joined.ticks,
-                            joined.panel_snapshot,
                             joined.regional_overview,
                             joined.wide_overview,
                             joined.vehicle_metas,
                         );
-                        send_changed_alerts(&mut stream, &mut sent_alerts, &panel_snapshot.alerts).await?;
-                        if let Some(panel) = &wanted.panel {
-                            let now = Utc::now().timestamp();
-                            let watch = panel_watch_key(panel, &panel_snapshot, now);
-                            if last_panel_watch != Some(watch) {
-                                last_panel_watch = Some(watch);
-                                let (hash, line) = render_panel(panel, &panel_snapshot, now);
-                                if last_panel_hash != Some(hash) {
-                                    last_panel_hash = Some(hash);
-                                    write_control_line(&mut stream, line.as_bytes()).await?;
-                                }
-                            }
+                        send_changed_alerts(&mut stream, &mut sent_alerts, &joined.alerts).await?;
+                        if let Some(panel) = &wanted.panel
+                            && let Some(line) = render_panel_if_changed(
+                                panel,
+                                &panel_state,
+                                &mut last_panel_watch,
+                                &mut last_panel_hash,
+                                false,
+                            )
+                        {
+                            write_control_line(&mut stream, line.as_bytes()).await?;
                         }
                         continue;
                     }
@@ -1599,28 +1862,6 @@ pub async fn serve(
                     }
                 }
 
-                let mut regional = OverviewRound::new(OVERVIEW_KIND);
-                if tick.regional_updated {
-                    for tile in &wanted.overview {
-                        if let Some(records) = tick.regional_overview.get(tile) {
-                            regional.add(records, &tick.vehicle_metas, &mut known_infos);
-                        }
-                    }
-                }
-                let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
-                if tick.wide_updated {
-                    if wanted.overview.contains(WIDE_WILDCARD) {
-                        for records in tick.wide_overview.values() {
-                            wide.add(records, &tick.vehicle_metas, &mut known_infos);
-                        }
-                    } else {
-                        for tile in &wanted.overview {
-                            if let Some(records) = tick.wide_overview.get(tile) {
-                                wide.add(records, &tick.vehicle_metas, &mut known_infos);
-                            }
-                        }
-                    }
-                }
                 let mut outgoing_refs: Vec<&[u8]> = Vec::new();
                 for tile in &wanted.tiles {
                     for datagram in tick.details.get(tile).into_iter().flatten() {
@@ -1654,12 +1895,37 @@ pub async fn serve(
                     Vec::new()
                 };
 
+                let mut regional = OverviewRound::new(OVERVIEW_KIND);
+                if tick.regional_updated {
+                    for tile in &wanted.overview {
+                        if let Some(records) = tick.regional_overview.get(tile) {
+                            regional.add(records, &tick.vehicle_metas, &known_infos);
+                        }
+                    }
+                }
+                let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
+                if tick.wide_updated {
+                    if wanted.overview.contains(WIDE_WILDCARD) {
+                        for records in tick.wide_overview.values() {
+                            wide.add(records, &tick.vehicle_metas, &known_infos);
+                        }
+                    } else {
+                        for tile in &wanted.overview {
+                            if let Some(records) = tick.wide_overview.get(tile) {
+                                wide.add(records, &tick.vehicle_metas, &known_infos);
+                            }
+                        }
+                    }
+                }
+
                 if !pending_infos.is_empty() {
                     let vehicles_line = vehicles_json_line(&pending_infos);
                     write_control_line(&mut stream, vehicles_line.as_bytes()).await?;
                 }
                 regional.send(&connection).await?;
                 wide.send(&connection).await?;
+                regional.commit_known(&mut known_infos);
+                wide.commit_known(&mut known_infos);
                 for datagram in outgoing_refs {
                     send_datagram_safe(&connection, datagram)?;
                 }
@@ -1667,25 +1933,22 @@ pub async fn serve(
                     send_datagram_safe(&connection, datagram)?;
                 }
 
-                panel_snapshot = tick.panel_snapshot.clone();
-                send_changed_alerts(&mut stream, &mut sent_alerts, &panel_snapshot.alerts).await?;
+                send_changed_alerts(&mut stream, &mut sent_alerts, &tick.alerts).await?;
                 regional_overview = tick.regional_overview.clone();
                 wide_overview = tick.wide_overview.clone();
                 vehicle_metas = tick.vehicle_metas.clone();
 
                 if tick.panel_updated
                     && let Some(panel) = &wanted.panel
+                    && let Some(line) = render_panel_if_changed(
+                        panel,
+                        &panel_state,
+                        &mut last_panel_watch,
+                        &mut last_panel_hash,
+                        false,
+                    )
                 {
-                    let now = Utc::now().timestamp();
-                    let watch = panel_watch_key(panel, &panel_snapshot, now);
-                    if last_panel_watch != Some(watch) {
-                        last_panel_watch = Some(watch);
-                        let (hash, line) = render_panel(panel, &panel_snapshot, now);
-                        if last_panel_hash != Some(hash) {
-                            last_panel_hash = Some(hash);
-                            write_control_line(&mut stream, line.as_bytes()).await?;
-                        }
-                    }
+                    write_control_line(&mut stream, line.as_bytes()).await?;
                 }
 
                 tick_count += 1;
@@ -1722,6 +1985,7 @@ mod tests {
             lon,
             lat,
             speed: Some(10.0),
+            heading: None,
             time: 1_700_000_000,
             seen_at,
             last_detail: Vec::new(),
@@ -1772,5 +2036,135 @@ mod tests {
         helsinki_numbers.sort_unstable();
         assert_eq!(helsinki_numbers, vec![5, 20]);
         assert_eq!(decoded_numbers(&wide[&oulu_tile]), vec![30]);
+    }
+
+    #[test]
+    fn detail_index_tracks_tile_moves_and_serves_tile_scoped_snapshots() {
+        let now = Instant::now();
+        let mut index = DetailIndex::default();
+        let detail = detail_record(7, None, None, 60.17, 24.94, 1_700_000_000, [None; 5]);
+        let meta = VehicleMeta {
+            version: 1,
+            json: Arc::from("[7,\"hsl:7\"]"),
+        };
+        index.upsert(
+            7,
+            DetailEntry {
+                id: "hsl:7".into(),
+                mode: "bus".into(),
+                detail_tile: "10/583/296".into(),
+                seen_at: now,
+                last_detail: detail.clone(),
+                meta: meta.clone(),
+            },
+        );
+        index.upsert(
+            7,
+            DetailEntry {
+                id: "hsl:7".into(),
+                mode: "bus".into(),
+                detail_tile: "10/584/296".into(),
+                seen_at: now,
+                last_detail: detail.clone(),
+                meta: meta.clone(),
+            },
+        );
+        let (old_dgrams, old_metas) = index.snapshot(&[], &["10/583/296".into()]);
+        assert!(old_dgrams.is_empty());
+        assert!(old_metas.is_empty());
+
+        index.upsert(
+            8,
+            DetailEntry {
+                id: "hsl:stale".into(),
+                mode: "bus".into(),
+                detail_tile: "10/584/296".into(),
+                seen_at: now - OVERVIEW_FRESH,
+                last_detail: detail,
+                meta,
+            },
+        );
+        let (new_dgrams, new_metas) = index.snapshot(&[], &["10/584/296".into()]);
+        assert_eq!(new_dgrams.len(), 1);
+        assert_eq!(new_metas.len(), 1);
+        assert_eq!(new_metas[0].0, 7);
+
+        index.remove(7);
+        let (after_dgrams, after_metas) = index.snapshot(&["hsl:7".into()], &["10/584/296".into()]);
+        assert!(after_dgrams.is_empty());
+        assert!(after_metas.is_empty());
+    }
+
+    #[test]
+    fn staged_overview_rounds_both_include_new_vehicle_info_before_commit() {
+        let mut metas = VehicleMetas::new();
+        metas.insert(
+            42,
+            VehicleMeta {
+                version: 1,
+                json: Arc::from("[42,\"hsl:42\"]"),
+            },
+        );
+        let rec = overview_record(42, 60.17, 24.94, 1_700_000_000, None, None, None);
+        let mut known = HashMap::new();
+
+        let mut regional = OverviewRound::new(OVERVIEW_KIND);
+        let mut wide = OverviewRound::new(WIDE_OVERVIEW_KIND);
+        regional.add(&rec, &metas, &known);
+        wide.add(&rec, &metas, &known);
+        assert_eq!(regional.infos.len(), 1);
+        assert_eq!(wide.infos.len(), 1);
+
+        regional.commit_known(&mut known);
+        wide.commit_known(&mut known);
+        assert_eq!(known.get(&42), Some(&1));
+
+        let mut regional_next = OverviewRound::new(OVERVIEW_KIND);
+        regional_next.add(&rec, &metas, &known);
+        assert!(regional_next.infos.is_empty());
+    }
+
+    #[test]
+    fn resolve_stop_target_ignores_early_arrival_and_stale_departure_for_moving_trains() {
+        use crate::timetable::StopTime;
+
+        let stop_times = [
+            StopTime::test(1, 1000, 1000, true),
+            StopTime::test(2, 1300, 1360, true),
+            StopTime::test(3, 1700, 1700, true),
+        ];
+        let distances = [0.0, 5000.0, 10_000.0];
+        let mut tracked = TrackedTrip::default();
+        tracked.apply_authoritative_stops(
+            &stop_times,
+            false,
+            &[
+                StopEvent {
+                    position: 0,
+                    kind: StopEventKind::Departed,
+                    time: 1000,
+                },
+                StopEvent {
+                    position: 1,
+                    kind: StopEventKind::Arrived,
+                    time: 1300,
+                },
+            ],
+            vec![None; 3],
+            1300,
+        );
+
+        assert_eq!(
+            resolve_stop_target(Some(&tracked), &distances, 4500.0, Some(19.0), None),
+            (None, Some(5000.0))
+        );
+        assert_eq!(
+            resolve_stop_target(Some(&tracked), &distances, 4980.0, Some(0.0), None),
+            (Some(true), Some(5000.0))
+        );
+        assert_eq!(
+            resolve_stop_target(Some(&tracked), &distances, 5400.0, Some(21.0), None),
+            (None, Some(10_000.0))
+        );
     }
 }

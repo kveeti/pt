@@ -1,11 +1,16 @@
-import { Command, Mount, Router, UiSchema } from "@effect/ui"
+import { Command, Component, Mount, Router, Subscription, UiSchema } from "@effect/ui"
 import { Popover } from "@effect/ui-kit"
 import { Html } from "@effect/ui/html"
-import { Effect, Schema } from "effect"
-import { AppRoute } from "./routes.ts"
+import { Effect, Schema, Stream } from "effect"
+import { CreditsContent, LoadMeta } from "./Credits.ts"
 import { Debug, DebugMenu } from "./DebugPanel.ts"
-import { Alert, AlertList, WarningIcon, Area, AreaSheet, isInSamePlace, nextStopIndex, Sheet, SheetState, SelectionPanel, StopPanel, TripPanel } from "./SelectionPanel.ts"
-import { ConnectionStatus, DebugStats, Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
+import { Bounds, cityFromEntityId, FeedEntry, groupFeedsForInfo, isFeedRelevant, selectFeedBanner, trackFeedTransitions } from "./feedStatus.ts"
+import { DebugStats } from "./map/debug.ts"
+import { ConnectionStatus } from "./map/transport.ts"
+import { AppRoute } from "./routes.ts"
+import { Alert, AlertList, Area, AreaSheet, isInSamePlace, nextStopIndex, SelectionPanel, StopPanel, TripPanel, WarningIcon } from "./SelectionPanel.ts"
+import { Sheet, SheetMetrics, SheetState } from "./Sheet.ts"
+import { Mode, SelectedVehicle, ShowVehicles } from "./VehicleMap.ts"
 
 const READ_ALERTS_KEY = "readAlerts"
 const MAX_READ_ALERTS = 500
@@ -29,10 +34,14 @@ const AppMessage = UiSchema.TaggedEnum({
   ClickedFollow: {},
   StoppedFollowing: {},
   ChangedArea: { area: Area },
-  ChangedSheet: { state: SheetState },
+  ChangedSheet: { metrics: SheetMetrics },
   ChangedStopPanel: { panel: StopPanel },
   ChangedTripPanel: { panel: TripPanel },
   ChangedAlerts: { alerts: Schema.Array(Alert) },
+  ChangedFeeds: { feeds: Schema.Array(FeedEntry) },
+  ChangedViewport: { bounds: Bounds },
+  TickedFeeds: { nowSec: Schema.Number },
+  ClickedDismissBanner: { key: Schema.String },
   RequestedOpenAlerts: {},
   RequestedCloseAlerts: {},
   RequestedOpenInfo: {},
@@ -63,46 +72,41 @@ const baseRouteKey = (route: AppRoute) =>
     ? AppRoute.print(AppRoute.Trip({ params: route.params }))
     : AppRoute.print(route)
 
-let cachedRouteObj: AppRoute | null = null
-let cachedPanelVal: ReturnType<typeof computePanelOf> = null
-const computePanelOf = (route: AppRoute) =>
-  route._tag === "Stop"
+const panelCache = new WeakMap<AppRoute, { readonly kind: "stop" | "vehicle" | "trip"; readonly id: string; readonly key: string } | null>()
+const panelOf = (route: AppRoute) => {
+  if (panelCache.has(route)) return panelCache.get(route)!
+  const value = route._tag === "Stop"
     ? { kind: "stop" as const, id: route.params.id, key: AppRoute.print(route) }
     : route._tag === "Vehicle" || route._tag === "VehicleRoute"
     ? { kind: "vehicle" as const, id: route.params.id, key: baseRouteKey(route) }
     : route._tag === "Trip" || route._tag === "TripRoute"
     ? { kind: "trip" as const, id: route.params.id, key: baseRouteKey(route) }
     : null
-const panelOf = (route: AppRoute) => {
-  if (route === cachedRouteObj) return cachedPanelVal
-  cachedRouteObj = route
-  cachedPanelVal = computePanelOf(route)
-  return cachedPanelVal
+  panelCache.set(route, value)
+  return value
 }
 
 const EMPTY_STRINGS: ReadonlyArray<string> = []
-let cachedStopTrip: TripPanel | null = null
-let cachedRouteStopIds: ReadonlyArray<string> = EMPTY_STRINGS
-let cachedPassedStopIds: ReadonlyArray<string> = EMPTY_STRINGS
-let cachedTripRoute: { readonly shape: string; readonly mode: string } | null = null
+const EMPTY_TRIP_SLICES = {
+  routeStopIds: EMPTY_STRINGS,
+  passedStopIds: EMPTY_STRINGS,
+  tripRoute: null as { readonly shape: string; readonly mode: string } | null
+}
+const tripSlicesCache = new WeakMap<TripPanel, typeof EMPTY_TRIP_SLICES>()
 const tripMapSlices = (trip: TripPanel | null) => {
-  if (trip === cachedStopTrip) {
-    return { routeStopIds: cachedRouteStopIds, passedStopIds: cachedPassedStopIds, tripRoute: cachedTripRoute }
+  if (trip?.value == null) return EMPTY_TRIP_SLICES
+  const cached = tripSlicesCache.get(trip)
+  if (cached !== undefined) return cached
+  const stopIds = trip.value.stops.map((stop) => stop.id)
+  const nextIndex = nextStopIndex(trip)
+  const passedCount = nextIndex === -1 ? stopIds.length : nextIndex
+  const slices = {
+    routeStopIds: stopIds.slice(passedCount),
+    passedStopIds: stopIds.slice(0, passedCount),
+    tripRoute: trip.value.shape ? { shape: trip.value.shape, mode: trip.value.mode } : null
   }
-  cachedStopTrip = trip
-  if (trip?.value == null) {
-    cachedRouteStopIds = EMPTY_STRINGS
-    cachedPassedStopIds = EMPTY_STRINGS
-    cachedTripRoute = null
-  } else {
-    const stopIds = trip.value.stops.map((stop) => stop.id)
-    const nextIndex = nextStopIndex(trip)
-    const passedCount = nextIndex === -1 ? stopIds.length : nextIndex
-    cachedRouteStopIds = stopIds.slice(passedCount)
-    cachedPassedStopIds = stopIds.slice(0, passedCount)
-    cachedTripRoute = trip.value.shape ? { shape: trip.value.shape, mode: trip.value.mode } : null
-  }
-  return { routeStopIds: cachedRouteStopIds, passedStopIds: cachedPassedStopIds, tripRoute: cachedTripRoute }
+  tripSlicesCache.set(trip, slices)
+  return slices
 }
 
 const nextSheetKey = (
@@ -130,22 +134,18 @@ const ReloadPage = Command.make("ReloadPage", { args: {} }, () => Effect.sync(()
 
 const ClearCacheAndReload = Command.make("ClearCacheAndReload", { args: {} }, () =>
   Effect.promise(async () => {
-    const registrations = await navigator.serviceWorker?.getRegistrations() ?? []
-    await Promise.all(registrations.map((registration) => registration.unregister()))
-    const keys = await caches.keys()
-    await Promise.all(keys.map((key) => caches.delete(key)))
-    location.reload()
+    try {
+      const registrations = await navigator.serviceWorker?.getRegistrations() ?? []
+      await Promise.all(registrations.map((registration) => registration.unregister()))
+      if (typeof caches !== "undefined") {
+        const keys = await caches.keys()
+        await Promise.all(keys.map((key) => caches.delete(key)))
+      }
+    } catch {
+    } finally {
+      location.reload()
+    }
   }))
-
-const LoadMeta = Command.make("LoadMeta", { args: {} }, () =>
-  Effect.tryPromise(async () => {
-    const response = await fetch("/api/meta")
-    if (!response.ok) return null
-    const body: unknown = await response.json()
-    if (typeof body !== "object" || body === null || !("digitransitReceivedAt" in body)) return null
-    const value = (body as { digitransitReceivedAt: unknown }).digitransitReceivedAt
-    return typeof value === "number" && Number.isFinite(value) ? value : null
-  }).pipe(Effect.catch(() => Effect.succeed(null))))
 
 const withRead = (readIds: ReadonlyArray<string>, alerts: ReadonlyArray<Alert>) => {
   const unread = alerts.map((alert) => alert.id).filter((id) => !readIds.includes(id))
@@ -161,118 +161,109 @@ const CollapseAttribution = Mount.make(
   () => Effect.sleep("5 seconds")
 )
 
-const formatCreditTimestamp = (date: Date): string => {
-  const pad = (n: number) => String(n).padStart(2, "0")
-  const offsetMin = -date.getTimezoneOffset()
-  const sign = offsetMin >= 0 ? "+" : "-"
-  const absMin = Math.abs(offsetMin)
-  const offsetH = Math.floor(absMin / 60)
-  const offsetM = absMin % 60
-  const tz = offsetM === 0 ? `UTC${sign}${offsetH}` : `UTC${sign}${offsetH}:${pad(offsetM)}`
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} ${tz}`
+const ConnectionBannerMount = Mount.make(
+  "ConnectionBanner",
+  {
+    args: {
+      text: Schema.NullOr(Schema.String),
+      detail: Schema.NullOr(Schema.String),
+      isWaiting: Schema.Boolean
+    }
+  },
+  (node: HTMLElement, initial, changes) =>
+    Effect.gen(function*() {
+      const textEl = document.createElement("span")
+      textEl.setAttribute("role", "status")
+      textEl.setAttribute("aria-live", "polite")
+      const detailEl = document.createElement("span")
+      detailEl.className = "connection-banner-detail"
+      const closeIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+      closeIcon.setAttribute("class", "connection-banner-close")
+      closeIcon.setAttribute("viewBox", "0 0 12 12")
+      closeIcon.setAttribute("fill", "none")
+      closeIcon.setAttribute("stroke", "currentColor")
+      closeIcon.setAttribute("stroke-width", "1.75")
+      closeIcon.setAttribute("stroke-linecap", "round")
+      closeIcon.setAttribute("aria-hidden", "true")
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path")
+      path.setAttribute("d", "M3 3l6 6M9 3l-6 6")
+      closeIcon.append(path)
+      node.replaceChildren(textEl, detailEl, closeIcon)
+
+      const apply = (next: {
+        readonly text: string | null
+        readonly detail: string | null
+        readonly isWaiting: boolean
+      }) => {
+        const isVisible = next.text !== null
+        if (isVisible) {
+          textEl.textContent = next.text
+          detailEl.textContent = next.detail ?? ""
+          detailEl.hidden = next.detail === null
+        }
+        node.classList.toggle("is-visible", isVisible)
+        node.classList.toggle("is-waiting", isVisible && next.isWaiting)
+        if ("disabled" in node) (node as HTMLButtonElement).disabled = !isVisible
+      }
+
+      apply(initial)
+      yield* Stream.runForEach(changes, (next) => Effect.sync(() => apply(next))).pipe(Effect.forkScoped)
+      return Component.noop
+    })
+)
+
+const selectedCityOf = (model: {
+  readonly route: AppRoute
+  readonly tripPanel: TripPanel | null
+}): string | null => {
+  const panel = panelOf(model.route)
+  const trip = model.tripPanel !== null && model.tripPanel.key === panel?.key ? model.tripPanel : null
+  const selectedId = model.route._tag === "Stop" ||
+      model.route._tag === "Vehicle" ||
+      model.route._tag === "VehicleRoute"
+    ? model.route.params.id
+    : trip?.value?.vehicle ?? null
+  return cityFromEntityId(selectedId ?? panel?.id ?? null)
 }
 
-const creditLink = <M>(h: Html.H<M>, href: string, label: string) =>
-  h.a.attrs({ href, target: "_blank", rel: "noopener noreferrer" }).children(label)
-
-const ccByLink = <M>(h: Html.H<M>) =>
-  creditLink(h, "https://creativecommons.org/licenses/by/4.0/", "CC BY 4.0")
-
-const CreditsContent = <M>(h: Html.H<M>, digitransitReceivedAt: number | null) => {
-  const digitransitDate = digitransitReceivedAt !== null
-    ? formatCreditTimestamp(new Date(digitransitReceivedAt * 1000))
-    : String(new Date().getFullYear())
-  return h.div.class("info-content").children(
-    h.h2.class("info-title").children("Data sources & credits"),
-    h.section.class("info-section").children(
-      h.h3.class("info-heading").children("Map"),
-      h.p.class("info-text").children(
-        creditLink(h, "https://openfreemap.org/", "OpenFreeMap"),
-        " · ",
-        creditLink(h, "https://openmaptiles.org/", "© OpenMapTiles"),
-        " · ",
-        creditLink(h, "https://www.openstreetmap.org/copyright", "© OpenStreetMap contributors"),
-        " (",
-        creditLink(h, "https://opendatacommons.org/licenses/odbl/", "ODbL"),
-        ")"
-      )
-    ),
-    h.section.class("info-section").children(
-      h.h3.class("info-heading").children("Transit data"),
-      h.ul.class("info-list").children(
-        h.li(
-          "© ",
-          creditLink(h, "https://digitransit.fi/", "Digitransit"),
-          ` (${digitransitDate}, `,
-          ccByLink(h),
-          ") — live vehicle positions & routing data. Geographic & address data based on OpenStreetMap (",
-          creditLink(h, "https://opendatacommons.org/licenses/odbl/", "ODbL"),
-          ")."
-        ),
-        h.li(
-          "© ",
-          creditLink(h, "https://www.hsl.fi/", "HSL"),
-          " (",
-          ccByLink(h),
-          ") — Helsinki region timetables, live positions (HFP), trip updates & alerts."
-        ),
-        h.li(
-          "Source: ",
-          creditLink(h, "https://www.digitraffic.fi/", "Fintraffic / Digitraffic"),
-          " (",
-          ccByLink(h),
-          ") — Finnish rail timetables, live train locations & passenger notices."
-        ),
-        h.li(
-          "© ",
-          creditLink(h, "https://opendata.waltti.fi/", "Waltti"),
-          " & regional transit authorities (",
-          ccByLink(h),
-          ") — Oulu (OSL), Jyväskylä (Linkki), Lahti (LSL), Kuopio (Vilkku), Joensuu, Lappeenranta, Hämeenlinna, Vaasa, Mikkeli, Pori, Kouvola (Koutsi), Kotka, Rovaniemi (Linkkari), Salo & Kajaani; Tampere service alerts."
-        ),
-        h.li(
-          "© ",
-          creditLink(h, "https://data.foli.fi/", "Föli / Turku Region Public Transport"),
-          " (",
-          ccByLink(h),
-          ") — timetables & alerts."
-        ),
-        h.li(
-          "© ",
-          creditLink(h, "https://www.nysse.fi/", "Nysse / City of Tampere"),
-          " (",
-          ccByLink(h),
-          ") — timetables & trip updates."
-        ),
-        h.li(
-          "© ",
-          creditLink(h, "https://www.matkahuolto.fi/", "Oy Matkahuolto Ab"),
-          " (",
-          ccByLink(h),
-          ") — timetables for Korsisaari, Ingves & Svanbäck, and Pahkakankaan Liikenne."
-        ),
-        h.li(
-          creditLink(h, "https://www.traficom.fi/", "Liikenne- ja viestintävirasto Traficom"),
-          " (",
-          ccByLink(h),
-          ", VARELY) & ",
-          creditLink(h, "https://www.rauma.fi/", "Rauman joukkoliikenne"),
-          " (",
-          ccByLink(h),
-          ", Rauma) via Digitransit."
-        ),
-        h.li(
-          creditLink(h, "https://harmanliikenne.fi/", "Härmän Liikenne Oy"),
-          " (feed published by ",
-          creditLink(h, "https://buspay.fi/", "Buspay Oy"),
-          ")."
-        )
-      ),
-      h.p.class("info-note").children(
-        "Transit data from these sources is combined, processed, and adapted for live map display."
-      )
-    )
-  )
+const activeBannerOf = (model: {
+  readonly route: AppRoute
+  readonly tripPanel: TripPanel | null
+  readonly connectionStatus: ConnectionStatus
+  readonly feeds: ReadonlyArray<FeedEntry>
+  readonly viewport: Bounds | null
+  readonly modes: ReadonlyArray<Mode>
+  readonly fallbackNoticeUntil: Readonly<Record<string, number>>
+  readonly dismissedBannerKeys: ReadonlyArray<string>
+  readonly feedNowSec: number
+}) => {
+  const raw = model.connectionStatus === "unsupported"
+    ? {
+      key: "connection:unsupported",
+      text: "Live updates require WebTransport (unsupported in this browser)",
+      detail: null,
+      hasCountdown: false,
+      isWaiting: false
+    }
+    : model.connectionStatus === "reconnecting"
+    ? {
+      key: "connection:reconnecting",
+      text: "Reconnecting to live feed…",
+      detail: null,
+      hasCountdown: false,
+      isWaiting: true
+    }
+    : model.connectionStatus === "connected"
+    ? selectFeedBanner({
+      feeds: model.feeds,
+      viewport: model.viewport,
+      selectedCity: selectedCityOf(model),
+      modes: model.modes,
+      fallbackNoticeUntil: model.fallbackNoticeUntil,
+      nowSec: model.feedNowSec
+    })
+    : null
+  return raw !== null && !model.dismissedBannerKeys.includes(raw.key) ? raw : null
 }
 
 export const App = Html.component({
@@ -293,6 +284,12 @@ export const App = Html.component({
     stopPanel: Schema.NullOr(StopPanel),
     tripPanel: Schema.NullOr(TripPanel),
     alerts: Schema.Array(Alert),
+    feeds: Schema.Array(FeedEntry),
+    viewport: Schema.NullOr(Bounds),
+    seenIssueIds: Schema.Array(Schema.String),
+    fallbackNoticeUntil: Schema.Record(Schema.String, Schema.Number),
+    dismissedBannerKeys: Schema.Array(Schema.String),
+    feedNowSec: Schema.Number,
     isAlertsOpen: Schema.Boolean,
     isInfoOpen: Schema.Boolean,
     isAttributionExpanded: Schema.Boolean,
@@ -300,6 +297,7 @@ export const App = Html.component({
     readAlertIds: Schema.Array(Schema.String),
     locateCount: Schema.Number,
     sheetState: SheetState,
+    sheetBottomPadding: Schema.Number,
     isDebugOpen: Schema.Boolean,
     isShowingDebugStatus: Schema.Boolean,
     debugMenu: Schema.NullOr(DebugMenu),
@@ -328,6 +326,12 @@ export const App = Html.component({
     stopPanel: null,
     tripPanel: null,
     alerts: [],
+    feeds: [],
+    viewport: null,
+    seenIssueIds: [],
+    fallbackNoticeUntil: {},
+    dismissedBannerKeys: [],
+    feedNowSec: Math.floor(Date.now() / 1000),
     isAlertsOpen: false,
     isInfoOpen: false,
     isAttributionExpanded: true,
@@ -335,6 +339,7 @@ export const App = Html.component({
     readAlertIds: storedReadAlertIds(),
     locateCount: 0,
     sheetState: "folded",
+    sheetBottomPadding: 0,
     isDebugOpen: import.meta.env.DEV,
     isShowingDebugStatus: false,
     debugMenu: null,
@@ -397,15 +402,78 @@ export const App = Html.component({
     ClickedFollow: ($) => $.evolve({ isFollowing: (following) => !following, isFocusing: false }),
     StoppedFollowing: ($) => $.evolve({ isFollowing: false }),
     ChangedArea: ($, { area }) => $.evolve({ area }),
-    ChangedSheet: ($, { state }) => $.evolve({ sheetState: state }),
+    ChangedSheet: ($, { metrics }) => $.evolve({ sheetState: metrics.state, sheetBottomPadding: metrics.bottomPadding }),
     ChangedStopPanel: ($, { panel }) => $.evolve({ stopPanel: panel }),
-    ChangedTripPanel: ($, { panel }) => $.evolve({ tripPanel: panel }),
+    ChangedTripPanel: ($, { panel }) => {
+      const isUnlinkedTrip = $.model.isFocusing &&
+        $.model.route._tag === "Trip" &&
+        panel.key === panelOf($.model.route)?.key &&
+        (panel.value === null || panel.value.vehicle === null)
+      return isUnlinkedTrip
+        ? $.evolve({ tripPanel: panel, isFocusing: false, focusContextId: null })
+        : $.evolve({ tripPanel: panel })
+    },
     ChangedAlerts: ($, { alerts }) => {
       const isAlertsOpen = $.model.isAlertsOpen && alerts.length > 0
       const readAlertIds = isAlertsOpen ? withRead($.model.readAlertIds, alerts) : $.model.readAlertIds
       const step = $.evolve({ alerts, isAlertsOpen, readAlertIds })
       return readAlertIds === $.model.readAlertIds ? step : step.run(SaveReadAlerts.make({ ids: readAlertIds }).pipe(Command.asNoop))
     },
+    ChangedFeeds: ($, { feeds }) => {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const { seenIssueIds, fallbackNoticeUntil } = trackFeedTransitions({
+        prevFeeds: $.model.feeds,
+        nextFeeds: feeds,
+        viewport: $.model.viewport,
+        selectedCity: selectedCityOf($.model),
+        modes: $.model.modes,
+        seenIssueIds: $.model.seenIssueIds,
+        fallbackNoticeUntil: $.model.fallbackNoticeUntil,
+        nowSec
+      })
+      return $.evolve({ feeds, seenIssueIds, fallbackNoticeUntil, feedNowSec: nowSec })
+    },
+    ChangedViewport: ($, { bounds }) => {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const selectedCity = selectedCityOf($.model)
+      const seen = new Set($.model.seenIssueIds)
+      let isSeenChanged = false
+      for (const feed of $.model.feeds) {
+        if (
+          feed.kind === "vehicles" &&
+          (feed.state === "checking" || feed.state === "down") &&
+          !seen.has(feed.id) &&
+          isFeedRelevant(feed, bounds, selectedCity, $.model.modes)
+        ) {
+          seen.add(feed.id)
+          isSeenChanged = true
+        }
+      }
+      return $.evolve({
+        viewport: bounds,
+        seenIssueIds: isSeenChanged ? [...seen] : $.model.seenIssueIds,
+        feedNowSec: nowSec
+      })
+    },
+    TickedFeeds: ($, { nowSec }) => {
+      const nextNotices: Record<string, number> = {}
+      let isPruned = false
+      for (const [id, until] of Object.entries($.model.fallbackNoticeUntil)) {
+        if (until > nowSec) {
+          nextNotices[id] = until
+        } else {
+          isPruned = true
+        }
+      }
+      return $.evolve({
+        feedNowSec: nowSec,
+        fallbackNoticeUntil: isPruned ? nextNotices : $.model.fallbackNoticeUntil
+      })
+    },
+    ClickedDismissBanner: ($, { key }) =>
+      key.length === 0 || $.model.dismissedBannerKeys.includes(key)
+        ? $.model
+        : $.evolve({ dismissedBannerKeys: (keys) => [...keys, key] }),
     RequestedOpenAlerts: ($) => {
       const readAlertIds = withRead($.model.readAlertIds, $.model.alerts)
       const step = $.evolve({ isAlertsOpen: true, readAlertIds, isFiltersOpen: false, isInfoOpen: false })
@@ -416,13 +484,20 @@ export const App = Html.component({
       isInfoOpen: true,
       isAttributionExpanded: false,
       isFiltersOpen: false,
-      isAlertsOpen: false
+      isAlertsOpen: false,
+      feedNowSec: Math.floor(Date.now() / 1000)
     }).run(LoadMeta.make({}).pipe(Command.map((digitransitReceivedAt) => AppMessage.LoadedMeta({ digitransitReceivedAt })))),
     RequestedCloseInfo: ($) => $.evolve({ isInfoOpen: false }),
     LoadedMeta: ($, { digitransitReceivedAt }) => $.evolve({ digitransitReceivedAt }),
     CollapsedAttribution: ($) => $.model.isAttributionExpanded ? $.evolve({ isAttributionExpanded: false }) : $.model,
     ChangedDebug: ($, { debug }) => $.evolve({ debug }),
-    ChangedConnection: ($, { status }) => $.evolve({ connectionStatus: status }),
+    ChangedConnection: ($, { status }) =>
+      status === "connected"
+        ? $.evolve({
+          connectionStatus: status,
+          dismissedBannerKeys: (keys) => keys.filter((key) => key !== "connection:reconnecting")
+        })
+        : $.evolve({ connectionStatus: status }),
     ClickedFilters: ($) => $.evolve({ isFiltersOpen: (isOpen) => !isOpen, isAlertsOpen: false, isInfoOpen: false }),
     ClickedLocate: ($) => $.evolve({ locateCount: (count) => count + 1, isFollowing: false }),
     ClickedDebug: ($) => $.evolve({ isDebugOpen: (isOpen) => !isOpen, debugMenu: null }),
@@ -440,9 +515,20 @@ export const App = Html.component({
       debugMenu: null
     })
   },
-  subscriptions: ({ model }) => [
-    Router.subscription(AppRoute, model.route, (route, location) => AppMessage.ChangedRoute({ route, isHistory: location.action === "pop" }))
-  ],
+  subscriptions: ({ model }) => {
+    const banner = activeBannerOf(model)
+    const hasPendingNotice = Object.values(model.fallbackNoticeUntil).some((until) => until > model.feedNowSec)
+    const isInfoCounting = model.isInfoOpen &&
+      groupFeedsForInfo(model.feeds, model.feedNowSec).some((row) => row.hasCountdown)
+    const isFeedClockActive = hasPendingNotice || (banner !== null && banner.hasCountdown) || isInfoCounting
+    return [
+      Router.subscription(AppRoute, model.route, (route, location) => AppMessage.ChangedRoute({ route, isHistory: location.action === "pop" })),
+      isFeedClockActive && Subscription.make(
+        "feed-clock",
+        Stream.tick("1 second").pipe(Stream.map(() => AppMessage.TickedFeeds({ nowSec: Math.floor(Date.now() / 1000) })))
+      )
+    ]
+  },
   view: (h, model) => {
     const { route } = model
     const panel = panelOf(route)
@@ -454,6 +540,7 @@ export const App = Html.component({
     const vehicle = model.vehicle !== null && model.vehicle.id === selectedId ? model.vehicle : null
     const { routeStopIds, passedStopIds, tripRoute } = tripMapSlices(trip)
     const unreadAlertCount = model.alerts.filter((alert) => !model.readAlertIds.includes(alert.id)).length
+    const banner = activeBannerOf(model)
     return h.main(
       h.div.class("map").onMount(
         ShowVehicles({
@@ -469,7 +556,7 @@ export const App = Html.component({
           routeLine: isRouteOverview && trip?.value ? { route: trip.value.route, mode: trip.value.mode } : null,
           routeStopIds,
           passedStopIds,
-          sheetState: model.sheetState,
+          sheetBottomPadding: model.sheetBottomPadding,
           locateCount: model.locateCount,
           isDebugOpen: model.isDebugOpen,
           isShowingDebugStatus: model.isDebugOpen && model.isShowingDebugStatus,
@@ -504,6 +591,10 @@ export const App = Html.component({
                 return AppMessage.ChangedTripPanel({ panel: event.panel })
               case "ChangedAlerts":
                 return AppMessage.ChangedAlerts({ alerts: event.alerts })
+              case "ChangedFeeds":
+                return AppMessage.ChangedFeeds({ feeds: event.feeds })
+              case "ChangedViewport":
+                return AppMessage.ChangedViewport({ bounds: event.bounds })
               case "ChangedDebug":
                 return AppMessage.ChangedDebug({ debug: event.debug })
               case "ChangedConnection":
@@ -514,15 +605,22 @@ export const App = Html.component({
           })
         )
       ),
-      (model.connectionStatus === "unsupported" || model.connectionStatus === "reconnecting") &&
-        h.div
-          .class("connection-banner")
-          .attrs({ role: "status", "aria-live": "polite" })
-          .children(
-            model.connectionStatus === "unsupported"
-              ? "Live updates require WebTransport (unsupported in this browser)"
-              : "Reconnecting to live feed…"
-          ),
+      h.button
+        .class("connection-banner")
+        .attrs({
+          type: "button",
+          "aria-hidden": banner === null ? "true" : "false",
+          "aria-label": banner !== null ? `${banner.text}, dismiss` : "Dismiss",
+          title: "Dismiss"
+        })
+        .on("click", AppMessage.ClickedDismissBanner({ key: banner?.key ?? "" }))
+        .onMount(
+          ConnectionBannerMount({
+            text: banner?.text ?? null,
+            detail: banner?.detail ?? null,
+            isWaiting: banner?.isWaiting ?? false
+          })
+        ),
       Debug(h, {
         isOpen: model.isDebugOpen,
         isShowingStatus: model.isShowingDebugStatus,
@@ -579,7 +677,9 @@ export const App = Html.component({
                 ),
               popover.portal(h.div)?.children(
                 popover.positioner(h.div).children(
-                  popover.popup(h.div).class("info-popover").children(CreditsContent(h, model.digitransitReceivedAt))
+                  popover.popup(h.div).class("info-popover").children(
+                    CreditsContent(h, model.digitransitReceivedAt, model.feeds, model.feedNowSec)
+                  )
                 )
               )
             )
@@ -684,7 +784,7 @@ export const App = Html.component({
         .class("sheet")
         .onMount(
           Sheet({ key: model.sheetKey, isOpening: route._tag !== "Home" }).pipe(
-            Mount.map((state) => AppMessage.ChangedSheet({ state }))
+            Mount.map((metrics) => AppMessage.ChangedSheet({ metrics }))
           )
         )
         .children(

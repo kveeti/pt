@@ -1,3 +1,4 @@
+import type { FeedEntry } from "../feedStatus.ts"
 import type { Shape } from "../motion.ts"
 import type { Alert, Line, StopPanel } from "../SelectionPanel.ts"
 
@@ -5,7 +6,7 @@ export const OVERVIEW_KIND = 0
 export const DETAIL_KIND = 1
 export const WIDE_OVERVIEW_KIND = 2
 export const DETAIL_STRIDE = 37
-export const OVERVIEW_STRIDE = 24
+export const OVERVIEW_STRIDE = 26
 export const METERS_PER_DEGREE = 111_320
 
 export type VehicleStatus = "running" | "offRoute" | "ended"
@@ -119,6 +120,7 @@ export interface ListedAlert extends Alert {
 export type LiveMessage =
   | VehicleInfoMessage
   | { readonly alerts: ReadonlyArray<ListedAlert> }
+  | { readonly feeds: ReadonlyArray<FeedEntry> }
   | { readonly panel: ServerPanel; readonly now: number }
 
 export interface Circle {
@@ -242,7 +244,8 @@ export const decodeOverviewVehicleInto = (
   out.time = view.getUint32(offset + 12, true)
   out.distance = finiteOrNull(view.getFloat32(offset + 16, true))
   out.speed = finiteOrNull(view.getFloat32(offset + 20, true))
-  out.heading = null
+  const rawHeading = view.getUint16(offset + 24, true)
+  out.heading = rawHeading >= 3600 ? null : rawHeading / 10
   out.acceleration = null
   out.stopDistance = null
   out.isDoorOpen = null
@@ -254,20 +257,23 @@ export const decodeOverviewVehicle = (
   view: DataView,
   offset: number,
   info: VehicleInfo
-): Vehicle => ({
-  id: info.id,
-  mode: info.mode,
-  route: info.route,
-  status: info.status,
-  shape: info.shape,
-  lat: view.getInt32(offset + 4, true) / 1e7,
-  lon: view.getInt32(offset + 8, true) / 1e7,
-  time: view.getUint32(offset + 12, true),
-  distance: finiteOrNull(view.getFloat32(offset + 16, true)),
-  speed: finiteOrNull(view.getFloat32(offset + 20, true)),
-  heading: null,
-  acceleration: null,
-  stopDistance: null,
-  isDoorOpen: null,
-  isAtStop: null
-})
+): Vehicle => {
+  const rawHeading = view.getUint16(offset + 24, true)
+  return {
+    id: info.id,
+    mode: info.mode,
+    route: info.route,
+    status: info.status,
+    shape: info.shape,
+    lat: view.getInt32(offset + 4, true) / 1e7,
+    lon: view.getInt32(offset + 8, true) / 1e7,
+    time: view.getUint32(offset + 12, true),
+    distance: finiteOrNull(view.getFloat32(offset + 16, true)),
+    speed: finiteOrNull(view.getFloat32(offset + 20, true)),
+    heading: rawHeading >= 3600 ? null : rawHeading / 10,
+    acceleration: null,
+    stopDistance: null,
+    isDoorOpen: null,
+    isAtStop: null
+  }
+}

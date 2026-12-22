@@ -1,4 +1,5 @@
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -9,6 +10,7 @@ use serde::de::IgnoredAny;
 use tokio::sync::mpsc;
 
 use crate::CLIENT_NAME;
+use crate::feed_health::{FeedHealth, FeedKind};
 use crate::live::Input;
 use crate::metrics::METRICS;
 use crate::realtime::{FeedMessage, TripDescriptor};
@@ -187,34 +189,22 @@ pub fn parse_hsl(topic: &str, payload: &[u8]) -> Option<Input> {
     })
 }
 
-pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
-    let parts: Vec<&str> = topic.split('/').collect();
-    if parts.len() < 10 {
-        return None;
-    }
-    let city = parts.get(3)?.to_lowercase();
-    if city == "digitraffic" {
-        return None;
-    }
-    let mode = match *parts.get(6)? {
-        "" => "bus".to_string(),
-        "RAIL" => "train".to_string(),
-        mode => mode.to_lowercase(),
-    };
-    let route = parts.get(parts.len().checked_sub(3)?)?;
-    let message = <FeedMessage as prost::Message>::decode(payload).ok()?;
-    let sent_at = message
-        .header
-        .and_then(|header| header.timestamp)
-        .filter(|&t| t > 0);
-    let vehicle = message
-        .entity
-        .into_iter()
-        .find_map(|entity| entity.vehicle)?;
+fn vehicle_from_gtfs_rt(
+    city: String,
+    mode: String,
+    route: String,
+    entity_id: Option<&str>,
+    vehicle: VehiclePosition,
+    sent_at: Option<u64>,
+) -> Option<Vehicle> {
     let position = vehicle.position?;
     let lat: f64 = position.latitude?.into();
     let lon: f64 = position.longitude?.into();
-    let number = vehicle.vehicle?.id?;
+    let number = vehicle
+        .vehicle
+        .and_then(|descriptor| descriptor.id)
+        .filter(|id| !id.is_empty())
+        .or_else(|| entity_id.filter(|id| !id.is_empty()).map(str::to_string))?;
     let start_date = vehicle
         .trip
         .as_ref()
@@ -227,11 +217,11 @@ pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
         .current_status
         .and_then(|status| VehicleStopStatus::try_from(status).ok());
 
-    Some(Input::Vehicle(Vehicle {
+    Some(Vehicle {
         id,
         city,
         mode,
-        route: route.to_string(),
+        route,
         lat,
         lon,
         time: vehicle.timestamp.filter(|&t| t > 0).or(sent_at)?,
@@ -249,18 +239,92 @@ pub fn parse_digitransit(topic: &str, payload: &[u8]) -> Option<Input> {
         stop_sequence: vehicle.current_stop_sequence,
         stop_status,
         is_dead_reckoned: false,
-    }))
+    })
+}
+
+pub fn vehicle_positions(city: &str, feed: FeedMessage) -> Vec<Vehicle> {
+    let sent_at = feed
+        .header
+        .and_then(|header| header.timestamp)
+        .filter(|&t| t > 0);
+    feed.entity
+        .into_iter()
+        .filter_map(|entity| {
+            let vehicle = entity.vehicle?;
+            vehicle_from_gtfs_rt(
+                city.to_string(),
+                String::new(),
+                String::new(),
+                entity.id.as_deref(),
+                vehicle,
+                sent_at,
+            )
+        })
+        .collect()
+}
+
+pub fn parse_digitransit(topic: &str, payload: &[u8], ignored_cities: &[&str]) -> Option<Input> {
+    let parts: Vec<&str> = topic.split('/').collect();
+    if parts.len() < 10 {
+        return None;
+    }
+    let city = parts.get(3)?.to_lowercase();
+    if ignored_cities.contains(&city.as_str()) {
+        return None;
+    }
+    let mode = match *parts.get(6)? {
+        "" => "bus".to_string(),
+        "RAIL" => "train".to_string(),
+        mode => mode.to_lowercase(),
+    };
+    let route = parts
+        .get(parts.len().checked_sub(3)?)?
+        .replace("%2F", "/")
+        .replace("%2f", "/");
+    let message = <FeedMessage as prost::Message>::decode(payload).ok()?;
+    let sent_at = message
+        .header
+        .and_then(|header| header.timestamp)
+        .filter(|&t| t > 0);
+    let (entity_id, vehicle) = message
+        .entity
+        .into_iter()
+        .find_map(|entity| Some((entity.id, entity.vehicle?)))?;
+    Some(Input::Vehicle(vehicle_from_gtfs_rt(
+        city,
+        mode,
+        route,
+        entity_id.as_deref(),
+        vehicle,
+        sent_at,
+    )?))
+}
+
+pub struct MqttFeed {
+    pub name: &'static str,
+    pub host: &'static str,
+    pub use_tls: bool,
+    pub topics: &'static [&'static str],
+    pub max_packet_size: usize,
+    pub health_city: &'static str,
+    pub health_kind: FeedKind,
 }
 
 pub async fn follow(
-    name: &str,
-    host: &str,
-    use_tls: bool,
-    topics: &'static [&'static str],
-    max_packet_size: usize,
-    parse: fn(&str, &[u8]) -> Option<Input>,
+    feed: MqttFeed,
+    parse: impl Fn(&str, &[u8]) -> Option<Input>,
     inputs: mpsc::UnboundedSender<Input>,
+    health: Arc<FeedHealth>,
 ) {
+    let MqttFeed {
+        name,
+        host,
+        use_tls,
+        topics,
+        max_packet_size,
+        health_city,
+        health_kind,
+    } = feed;
     let random = RandomState::new().hash_one(name) & 0xffffff;
     let port = if use_tls { 8883 } else { 1883 };
     let mut options = MqttOptions::new(format!("{CLIENT_NAME}-{random:06x}"), host, port);
@@ -270,8 +334,9 @@ pub async fn follow(
     options.set_keep_alive(Duration::from_secs(30));
     options.set_max_packet_size(max_packet_size, max_packet_size);
     let (client, mut event_loop) = AsyncClient::new(options, 100);
-    let mut failures = 0;
+    let mut failures = 0u32;
     let mut last_recorded_at = 0i64;
+    let mut last_health_at = 0i64;
     let attributes = [KeyValue::new("feed", name.to_owned())];
 
     loop {
@@ -282,6 +347,7 @@ pub async fn follow(
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
                 tracing::info!(feed = name, "connected");
                 failures = 0;
+                health.report_mqtt_connected(health_city, health_kind, Utc::now().timestamp());
                 for &topic in topics {
                     if let Err(error) = client.subscribe(topic, QoS::AtMostOnce).await {
                         tracing::warn!(feed = name, topic, %error, "subscribe failed");
@@ -297,21 +363,36 @@ pub async fn follow(
                     last_recorded_at = now;
                     METRICS.feed_last_received_at.record(now, &attributes);
                 }
-                if let Some(input) = parse(&publish.topic, &publish.payload)
-                    && inputs.send(input).is_err()
-                {
-                    return;
+                if let Some(input) = parse(&publish.topic, &publish.payload) {
+                    if now != last_health_at {
+                        last_health_at = now;
+                        health.report_mqtt_message(health_city, health_kind, now);
+                    }
+                    if inputs.send(input).is_err() {
+                        return;
+                    }
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if health_city == "digitransit" && health_kind == FeedKind::Vehicles {
+                    health.report_digitransit_silent(Utc::now().timestamp());
+                }
+            }
             Err(error) => {
                 METRICS.feed_reconnects.add(1, &attributes);
-                failures += 1;
+                failures = failures.saturating_add(1);
                 let wait = match failures {
                     1 | 2 => 1,
                     3 => 5,
                     _ => 30,
                 };
+                health.report_mqtt_error(
+                    health_city,
+                    health_kind,
+                    failures,
+                    wait,
+                    Utc::now().timestamp(),
+                );
                 tracing::warn!(feed = name, %error, "reconnecting in {wait} s");
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
@@ -347,5 +428,72 @@ mod tests {
         assert_eq!(trip.direction_id, Some(0));
         assert_eq!(trip.start_date.as_deref(), Some("20261210"));
         assert_eq!(trip.start_time.as_deref(), Some("23:29"));
+    }
+
+    #[test]
+    fn parses_gtfs_rt_vehicle_positions_and_skips_ignored_mqtt_cities() {
+        use crate::realtime::{FeedEntity, FeedHeader, FeedMessage};
+        use prost::Message;
+
+        let feed = FeedMessage {
+            header: Some(FeedHeader {
+                timestamp: Some(1_797_888_468),
+            }),
+            entity: vec![FeedEntity {
+                id: Some("6990_179".to_string()),
+                vehicle: Some(VehiclePosition {
+                    trip: Some(TripDescriptor {
+                        trip_id: Some("142_22583_19718974".to_string()),
+                        route_id: Some("306990".to_string()),
+                        direction_id: Some(0),
+                        start_date: Some("20261221".to_string()),
+                        ..TripDescriptor::default()
+                    }),
+                    position: Some(Position {
+                        latitude: Some(61.49786),
+                        longitude: Some(23.74313),
+                        bearing: Some(278.0),
+                        speed: Some(7.5),
+                    }),
+                    current_stop_sequence: Some(27),
+                    current_status: Some(VehicleStopStatus::InTransitTo as i32),
+                    timestamp: Some(1_797_888_467),
+                    vehicle: Some(VehicleDescriptor {
+                        id: Some("6990_179".to_string()),
+                    }),
+                }),
+                ..FeedEntity::default()
+            }],
+        };
+
+        let vehicles = vehicle_positions("tampere", feed.clone());
+        assert_eq!(vehicles.len(), 1);
+        assert_eq!(vehicles[0].id, "tampere:6990_179");
+        assert_eq!(vehicles[0].city, "tampere");
+        assert_eq!(vehicles[0].mode, "");
+        assert_eq!(vehicles[0].route, "");
+        assert_eq!(vehicles[0].time, 1_797_888_467);
+        assert_eq!(vehicles[0].stop_sequence, Some(27));
+        assert_eq!(vehicles[0].is_at_stop, Some(false));
+
+        let bytes = feed.encode_to_vec();
+        let topic = "/gtfsrt/vp/tampere/1/2/BUS/306990/0/30/61;23/6990_179";
+        assert!(parse_digitransit(topic, &bytes, &["digitraffic", "tampere"]).is_none());
+        let Some(Input::Vehicle(parsed)) =
+            parse_digitransit(topic, &bytes, &["digitraffic", "foli"])
+        else {
+            panic!("expected Vehicle");
+        };
+        assert_eq!(parsed.city, "tampere");
+        assert_eq!(parsed.mode, "bus");
+        assert_eq!(parsed.route, "30");
+
+        let slash_topic = "/gtfsrt/vp/tampere/1/2/BUS/306990/0/10%2F11/61;23/6990_179";
+        let Some(Input::Vehicle(parsed_slash)) =
+            parse_digitransit(slash_topic, &bytes, &["digitraffic", "foli"])
+        else {
+            panic!("expected Vehicle");
+        };
+        assert_eq!(parsed_slash.route, "10/11");
     }
 }

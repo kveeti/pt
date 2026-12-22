@@ -1,7 +1,7 @@
 import { Component, Mount } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
 import { Effect, Schema, Stream } from "effect"
-import { DEBUG_FINLAND, DEBUG_PLACES, type DebugStats } from "./VehicleMap.ts"
+import { DEBUG_FINLAND, DEBUG_PLACES, type DebugStats } from "./map/debug.ts"
 
 const formatBytes = (bytes: number) => {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`

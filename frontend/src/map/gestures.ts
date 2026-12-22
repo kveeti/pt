@@ -62,7 +62,10 @@ export const attachMapGestures = (node: HTMLElement, map: maplibregl.Map): MapGe
     const target = pinchTarget
     if (isDone) pinchTarget = null
     map.zoomTo(isDone ? target : zoom + (target - zoom) * follow, { duration: 0, around: pinchAround })
-    if (isDone) return
+    if (isDone) {
+      onGestureEnd?.()
+      return
+    }
     pinchFrame = requestAnimationFrame(stepPinch)
   }
 
@@ -110,10 +113,17 @@ export const attachMapGestures = (node: HTMLElement, map: maplibregl.Map): MapGe
   }
   const onTouchEnd = (event: maplibregl.MapTouchEvent) => {
     isTouchingMap = event.originalEvent.touches.length > 0
+    if (!isTouchingMap && !map.isMoving()) onGestureEnd?.()
+  }
+  const onBlur = () => {
+    const wasTouching = isTouchingMap
+    isTouchingMap = false
+    if (wasTouching && !map.isMoving()) onGestureEnd?.()
   }
 
   node.addEventListener("wheel", handleWheel, { capture: true, passive: false })
   node.addEventListener("pointerdown", stopPinch, { capture: true })
+  window.addEventListener("blur", onBlur)
   map.on("touchstart", onTouchStart)
   map.on("touchend", onTouchEnd)
   map.on("touchcancel", onTouchEnd)
@@ -129,6 +139,7 @@ export const attachMapGestures = (node: HTMLElement, map: maplibregl.Map): MapGe
     destroy: () => {
       node.removeEventListener("wheel", handleWheel, { capture: true })
       node.removeEventListener("pointerdown", stopPinch, { capture: true })
+      window.removeEventListener("blur", onBlur)
       map.off("touchstart", onTouchStart)
       map.off("touchend", onTouchEnd)
       map.off("touchcancel", onTouchEnd)

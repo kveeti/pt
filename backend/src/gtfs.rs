@@ -13,14 +13,14 @@ use crate::timetable::{LoadContext, Mode, Timetable};
 
 const METERS_PER_DEGREE: f64 = 111_320.0;
 const MAX_OFFSET_METERS: f64 = 40.0;
-const TRAIN_MAX_OFFSET_METERS: f64 = 45.0;
+const TRAIN_MAX_OFFSET_METERS: f64 = 120.0;
 const METRO_MAX_OFFSET_METERS: f64 = 60.0;
 const STICKY_METERS: f64 = 20.0;
 const JUMP_COST: f64 = 0.1;
 const WINDOW_BEHIND_METERS: f64 = 200.0;
 const WINDOW_AHEAD_METERS: f64 = 2000.0;
 const PLACE_RADIUS_METERS: f64 = 150.0;
-const MAX_GTFS_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_GTFS_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DIGITRANSIT_DATA_URL: &str = "https://api.digitransit.fi/routing-data/";
 pub const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
@@ -253,6 +253,7 @@ pub struct Network {
     pub generation: u64,
     pub timetable: Timetable,
     pub tiles: Tiles,
+    pub city_bounds: HashMap<String, [f64; 4]>,
     pub delta_shapes: HashMap<String, Vec<u8>>,
     pub fresh_until: i64,
     pub digitransit_received_at: Option<i64>,
@@ -394,10 +395,15 @@ impl Shape {
     pub fn heading_at(&self, distance: f64) -> Option<f64> {
         let total = *self.distances.last()?;
         let ahead = (distance + 25.0).min(total);
-        if ahead - distance < 5.0 {
+        let start = if ahead - distance < 5.0 {
+            (ahead - 25.0).max(0.0)
+        } else {
+            distance
+        };
+        if ahead - start < 5.0 {
             return None;
         }
-        let p0 = self.point_at(distance)?;
+        let p0 = self.point_at(start)?;
         let p1 = self.point_at(ahead)?;
         let cos = p0[1].to_radians().cos();
         let dx = (p1[0] - p0[0]) * cos * METERS_PER_DEGREE;
@@ -554,6 +560,27 @@ impl Network {
             })
             .collect();
         network.tiles = tiles::build(&network.timetable.stops, &visible_on_map, &places);
+        for (i, stop) in network.timetable.stops.iter().enumerate() {
+            if !network.timetable.stop_has_departures(i)
+                || !stop.lon.is_finite()
+                || !stop.lat.is_finite()
+            {
+                continue;
+            }
+            let Some((city, _)) = stop.id.split_once(':') else {
+                continue;
+            };
+            network
+                .city_bounds
+                .entry(city.to_string())
+                .and_modify(|bounds| {
+                    bounds[0] = bounds[0].min(stop.lon);
+                    bounds[1] = bounds[1].min(stop.lat);
+                    bounds[2] = bounds[2].max(stop.lon);
+                    bounds[3] = bounds[3].max(stop.lat);
+                })
+                .or_insert([stop.lon, stop.lat, stop.lon, stop.lat]);
+        }
         network.delta_shapes = network
             .shapes
             .iter()
@@ -643,7 +670,8 @@ impl Network {
             } else {
                 side_base
             };
-            let name_clusters = clusters.entry(base.to_string()).or_default();
+            let key = place_cluster_key(city, base);
+            let name_clusters = clusters.entry(key.to_string()).or_default();
             let cluster = name_clusters.iter_mut().find(|members| {
                 let is_near = members
                     .iter()
@@ -675,7 +703,8 @@ impl Network {
                 .split(':')
                 .next()
                 .unwrap_or_default();
-            let base = place_base_name(city, &stops[members[0]].name).to_string();
+            let base = place_cluster_key(city, place_base_name(city, &stops[members[0]].name))
+                .to_string();
             groups.push((Some(parent), base, members));
         }
         for (base, name_clusters) in clusters {
@@ -898,7 +927,7 @@ impl Network {
         lat: f64,
         previous: Option<&Located>,
         mode: &str,
-    ) -> Option<Located> {
+    ) -> (Option<Located>, Option<f64>) {
         let max_offset = match mode {
             "train" => TRAIN_MAX_OFFSET_METERS,
             "metro" => METRO_MAX_OFFSET_METERS,
@@ -906,9 +935,13 @@ impl Network {
         };
         let candidates = match trip_shape {
             Some(shape) => std::slice::from_ref(shape),
-            None => self.candidates.get(route_key?)?,
+            None => match route_key.and_then(|key| self.candidates.get(key)) {
+                Some(list) => list.as_slice(),
+                None => return (None, None),
+            },
         };
         let mut best: Option<(f64, Located)> = None;
+        let mut trip_offset: Option<f64> = None;
 
         for shape_key in candidates {
             let Some(shape) = self.shapes.get(shape_key) else {
@@ -932,6 +965,9 @@ impl Network {
             }) else {
                 continue;
             };
+            if trip_shape == Some(shape_key) {
+                trip_offset = Some(offset);
+            }
             let score = if previous_distance.is_some() {
                 offset - STICKY_METERS
             } else {
@@ -953,12 +989,14 @@ impl Network {
             }
         }
 
-        best.map(|(_, located)| located)
+        (best.map(|(_, located)| located), trip_offset)
     }
 
-    pub fn offset(&self, shape_key: &str, lon: f64, lat: f64) -> Option<f64> {
-        let (offset, _) = self.shapes.get(shape_key)?.project(lon, lat, None, None)?;
-        Some(offset)
+    pub fn heading_at(&self, located: &Located) -> Option<f64> {
+        self.shapes
+            .get(&located.shape)?
+            .heading_at(located.distance)
+            .map(|rad| rad.to_degrees().rem_euclid(360.0))
     }
 }
 
@@ -980,8 +1018,13 @@ pub fn split_side<'a>(city: &str, name: &'a str) -> (&'a str, Option<&'a str>) {
                 return parsed;
             }
         }
-        "foli" | "hameenlinna" | "korsisaari" | "mikkeli" | "pori" => {
+        "foli" | "hameenlinna" | "korsisaari" | "mikkeli" | "pori" | "varely" => {
             if let Some(parsed) = split_trailing_laituri(trimmed) {
+                return parsed;
+            }
+        }
+        "tampere" => {
+            if let Some(parsed) = split_ordinal_laituri(trimmed) {
                 return parsed;
             }
         }
@@ -1048,12 +1091,33 @@ fn split_paren_direction(trimmed: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
+fn split_ordinal_laituri(trimmed: &str) -> Option<(&str, Option<&str>)> {
+    let before_kw = strip_suffix_case_insensitive(trimmed, "laiturit")
+        .or_else(|| strip_suffix_case_insensitive(trimmed, "laituri"))?;
+    let before_dot = before_kw.trim_end().strip_suffix('.')?;
+    let (base, platform) = before_dot.rsplit_once(' ')?;
+    let base = base.trim_end();
+    if base.is_empty()
+        || platform.is_empty()
+        || platform.len() > 6
+        || !platform
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+        || !platform.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((base, Some(platform)))
+}
+
 fn split_trailing_side(trimmed: &str) -> (&str, Option<&str>) {
     match trimmed.rsplit_once(' ') {
         Some((base, side))
             if !base.trim_end().is_empty()
                 && ((side.len() == 1 && side.as_bytes()[0].is_ascii_uppercase())
-                    || matches!(side, "E1" | "E2" | "P1" | "P2")) =>
+                    || (side.len() == 2
+                        && side.as_bytes()[0].is_ascii_uppercase()
+                        && side.as_bytes()[1].is_ascii_digit())) =>
         {
             (base.trim_end(), Some(side))
         }
@@ -1119,8 +1183,20 @@ fn strip_place_suffix<'a>(city: &str, name: &'a str) -> &'a str {
         }
         "harma" => strip_word_suffix(trimmed, &["päätepysäkki", "lähtöalueet"]),
         "kotka" | "linkki" => strip_word_suffix(trimmed, &["päätepysäkki"]),
+        "tampere" => strip_word_suffix(trimmed, &["saapuvat"]),
+        "foli" | "hameenlinna" => strip_word_suffix(trimmed, &["tulolaituri"]),
         _ => trimmed,
     }
+}
+
+fn place_cluster_key<'a>(city: &str, base: &'a str) -> &'a str {
+    if matches!(city, "foli" | "hameenlinna" | "salo" | "tampere" | "varely")
+        && let Some(before) = strip_suffix_case_insensitive(base, "linja-autoasema")
+        && (before.is_empty() || before.ends_with([' ', ',']))
+    {
+        return "Linja-autoasema";
+    }
+    base
 }
 
 fn place_base_name<'a>(city: &str, name: &'a str) -> &'a str {
@@ -1284,6 +1360,46 @@ mod tests {
         assert_eq!(
             split_side("oulu", "Keskusta, laituri 1"),
             ("Keskusta, laituri 1", None)
+        );
+        assert_eq!(
+            split_side("foli", "Kompassisairaala A1"),
+            ("Kompassisairaala", Some("A1"))
+        );
+        assert_eq!(
+            split_side("foli", "Kompassisairaala B4"),
+            ("Kompassisairaala", Some("B4"))
+        );
+        assert_eq!(
+            split_side("tampere", "Linja-autoasema L2"),
+            ("Linja-autoasema", Some("L2"))
+        );
+        assert_eq!(
+            split_side("tampere", "Linja-autoasema 3.laituri"),
+            ("Linja-autoasema", Some("3"))
+        );
+        assert_eq!(
+            split_side("tampere", "Linja-autoasema 4.-7.laiturit"),
+            ("Linja-autoasema", Some("4.-7"))
+        );
+        assert_eq!(
+            split_side("varely", "Salon linja-autoasema, laituri 3"),
+            ("Salon linja-autoasema", Some("3"))
+        );
+        assert_eq!(
+            strip_place_suffix("tampere", "Linja-autoasema saapuvat"),
+            "Linja-autoasema"
+        );
+        assert_eq!(
+            strip_place_suffix("foli", "Linja-autoasema, tulolaituri"),
+            "Linja-autoasema"
+        );
+        assert_eq!(
+            place_cluster_key("varely", "Tampereen Linja-autoasema"),
+            "Linja-autoasema"
+        );
+        assert_eq!(
+            place_cluster_key("foli", "Turun linja-autoasema"),
+            "Linja-autoasema"
         );
     }
 

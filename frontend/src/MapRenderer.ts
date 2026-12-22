@@ -381,13 +381,14 @@ void main() {
   vec2 local;
   vec2 localFrag;
   if (u_style > 0.5) {
-    float rad = 0.65;
-    vec2 q = vec2(size * 0.62, max(0.01, size - 2.0 * rad));
-    v_tri = vec3(q, 1.0 / dot(q, q));
-    float w = q.x + rad + 1.0 + pad;
+    float w = size * 0.82;
+    float h = size * 0.72;
+    float thick = size * 0.20;
+    v_tri = vec3(w, h, thick);
+    float ext = thick + 0.6 + pad;
     vec2 t = a_corner * 0.5 + 0.5;
-    local = vec2(mix(-w, w, t.x), mix(-(size + 1.0 + pad), 1.0 + pad, t.y));
-    localFrag = vec2(local.x, local.y + size - rad);
+    local = vec2(mix(-(w + ext), w + ext, t.x), mix(-(h + ext), ext, t.y));
+    localFrag = local;
   } else {
     // Triangle sits in x: [-size, +size], y: [-size, 0] (anchor at bottom center, tip pointing up at y = -size)
     v_tri = vec3(size, size * 0.12, 0.0);
@@ -420,15 +421,13 @@ out vec4 outColor;
 void main() {
   float aa = 0.65 * u_invDpr;
   if (u_style > 0.5) {
-    // Balanced, softly-tipped pointer with 1px white border matching badge ring
-    vec2 q = v_tri.xy;
+    vec2 ba = v_tri.xy;
+    float thick = v_tri.z;
     vec2 p = vec2(abs(v_local.x), v_local.y);
-    vec2 a = p - q * clamp(dot(p, q) * v_tri.z, 0.0, 1.0);
-    vec2 b = p - vec2(clamp(p.x, 0.0, q.x), q.y);
-    float d = min(dot(a, a), dot(b, b));
-    float signD = max(p.x * q.y - p.y * q.x, p.y - q.y);
-    float dist = sqrt(d) * sign(signD) - 0.65;
-    float outer = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, dist);
+    vec2 pa = p - vec2(0.0, -ba.y);
+    float proj = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    float dist = length(pa - ba * proj) - thick;
+    float outer = 1.0 - smoothstep(0.6 - aa, 0.6 + aa, dist);
     if (outer <= 0.002) discard;
     float fillMask = 1.0 - smoothstep(-aa, aa, dist);
     vec3 rgb = mix(vec3(1.0), v_color.rgb, fillMask);

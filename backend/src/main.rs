@@ -1,5 +1,7 @@
 mod alerts;
+mod feed_health;
 mod feeds;
+mod foli;
 mod gtfs;
 mod http;
 mod live;
@@ -19,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Days, NaiveTime, TimeZone, Utc};
 use chrono_tz::Europe::Helsinki;
+use feed_health::{FeedHealth, FeedKind};
 use gtfs::{DIGITRANSIT_DATA_URL, Network, SOURCES, Source};
 use live::Input;
 use metrics::METRICS;
@@ -29,17 +32,20 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tracing::Instrument as _;
 use wtransport::endpoint::IncomingSession;
 use wtransport::endpoint::endpoint_side::Server;
 use wtransport::tls::Sha256DigestFmt;
+use wtransport::tls::self_signed::time::{Duration as WtDuration, OffsetDateTime};
 use wtransport::{Endpoint, Identity, ServerConfig};
 
 const DEFAULT_WEBTRANSPORT_PORT: u16 = 8433;
 const DEFAULT_PORT: u16 = 8000;
 const MAX_CLIENTS: usize = 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+const MAX_GTFS_ZIP_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_FEED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const HSL_TU_MAX_PACKET_SIZE: usize = 4 * 1024 * 1024;
 const RELOAD_TIME: NaiveTime = NaiveTime::from_hms_opt(4, 0, 0).unwrap();
@@ -47,16 +53,42 @@ const RELOAD_MARGIN: Duration = Duration::from_secs(10 * 60);
 const RELOAD_RETRY: Duration = Duration::from_secs(10 * 60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MIN_CHECK_GAP_SECONDS: i64 = 15 * 60;
+const MAX_CACHE_CONTROL_SECONDS: i64 = 6 * 60 * 60;
+const REQUIRED_GTFS_FILES: [&str; 4] = ["stops.txt", "routes.txt", "trips.txt", "stop_times.txt"];
 pub const CLIENT_NAME: &str = if cfg!(debug_assertions) {
     "pt.veetik.com-dev"
 } else {
     "pt.veetik.com-prod"
 };
 
+pub async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        anyhow::bail!("response body exceeds {max_bytes} byte limit ({len} bytes)");
+    }
+    let initial = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes));
+    let mut bytes = Vec::with_capacity(initial);
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("response body exceeds {max_bytes} byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn serve_client(
     incoming: IncomingSession,
     inputs: mpsc::UnboundedSender<Input>,
     network: watch::Receiver<Arc<Network>>,
+    feeds: watch::Receiver<Arc<str>>,
 ) -> anyhow::Result<()> {
     let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         incoming.await?.accept().await
@@ -79,7 +111,7 @@ async fn serve_client(
     };
     METRICS.client_sessions_active.add(1, &[]);
     let started_at = Instant::now();
-    let result = live::serve(connection, inputs, network).await;
+    let result = live::serve(connection, inputs, network, feeds).await;
     METRICS.client_sessions_active.add(-1, &[]);
     let outcome = if result.is_ok() { "ok" } else { "error" };
     METRICS.client_session_duration.record(
@@ -129,11 +161,18 @@ async fn cleanup_stale_tmp_files() {
     }
 }
 
+async fn write_file_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = format!("{path}.tmp");
+    tokio::fs::write(&temporary, bytes).await?;
+    tokio::fs::rename(&temporary, path).await
+}
+
 #[tracing::instrument(skip_all, fields(source = source.id))]
 async fn download(
     client: &reqwest::Client,
     source: &Source,
     digitransit_key: Option<&str>,
+    is_forced: bool,
 ) -> anyhow::Result<bool> {
     let path = source.gtfs_path();
     let checked_path = format!("gtfs/{}.json", source.id);
@@ -143,7 +182,7 @@ async fn download(
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => Checked::default(),
     };
-    if is_present && now < checked.next_check_at {
+    if is_present && !is_forced && now < checked.next_check_at {
         return Ok(false);
     }
     let mut request = client.get(source.gtfs_url);
@@ -156,7 +195,7 @@ async fn download(
         next_check_at: now + MIN_CHECK_GAP_SECONDS,
         ..checked
     };
-    tokio::fs::write(&checked_path, serde_json::to_vec(&checked)?).await?;
+    write_file_atomic(&checked_path, &serde_json::to_vec(&checked)?).await?;
 
     if is_present {
         if let Some(etag) = &checked.etag {
@@ -175,34 +214,74 @@ async fn download(
             .map(str::to_string)
     };
     let max_age = header(CACHE_CONTROL)
+        .as_deref()
         .and_then(|value| {
-            value
-                .split(',')
-                .find_map(|part| part.trim().strip_prefix("max-age=")?.parse::<i64>().ok())
+            value.split(',').find_map(|part| {
+                let (key, val) = part.trim().split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("max-age")
+                    .then(|| val.trim().parse::<i64>().ok())
+                    .flatten()
+            })
         })
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .clamp(0, MAX_CACHE_CONTROL_SECONDS);
     let is_not_modified = response.status() == StatusCode::NOT_MODIFIED;
-    let next = Checked {
-        next_check_at: now + max_age.max(MIN_CHECK_GAP_SECONDS),
-        etag: header(ETAG).or(checked.etag),
-        last_modified: header(LAST_MODIFIED).or(checked.last_modified),
+    let next = if is_not_modified {
+        Checked {
+            next_check_at: now + max_age.max(MIN_CHECK_GAP_SECONDS),
+            etag: header(ETAG).or(checked.etag),
+            last_modified: header(LAST_MODIFIED).or(checked.last_modified),
+        }
+    } else {
+        Checked {
+            next_check_at: now + max_age.max(MIN_CHECK_GAP_SECONDS),
+            etag: header(ETAG),
+            last_modified: header(LAST_MODIFIED),
+        }
     };
     let mut is_changed = false;
     if !is_not_modified {
+        if let Some(len) = response.content_length()
+            && len > MAX_GTFS_ZIP_BYTES
+        {
+            anyhow::bail!(
+                "GTFS zip exceeds {MAX_GTFS_ZIP_BYTES} byte limit ({len} bytes)"
+            );
+        }
         tracing::info!(source = source.id, "downloading timetable");
         let temporary = format!("{path}.tmp");
         let mut file = tokio::fs::File::create(&temporary).await?;
-        while let Some(chunk) = response.chunk().await? {
-            file.write_all(&chunk).await?;
+        let mut written: u64 = 0;
+        let write_result: anyhow::Result<()> = async {
+            while let Some(chunk) = response.chunk().await? {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > MAX_GTFS_ZIP_BYTES {
+                    anyhow::bail!("GTFS zip exceeds {MAX_GTFS_ZIP_BYTES} byte limit");
+                }
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            Ok(())
         }
-        file.flush().await?;
+        .await;
         drop(file);
+        if let Err(error) = write_result {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error);
+        }
 
         let temp_check = temporary.clone();
         let existing_path = path.clone();
         let verification = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             let file = std::fs::File::open(&temp_check)?;
-            let _archive = zip::ZipArchive::new(file)?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            for required in REQUIRED_GTFS_FILES {
+                archive
+                    .by_name(required)
+                    .map_err(|_| anyhow::anyhow!("GTFS zip missing {required}"))?;
+            }
+            drop(archive);
             let same = files_identical(&temp_check, &existing_path)?;
             Ok(!same)
         })
@@ -221,7 +300,7 @@ async fn download(
             }
         }
     }
-    tokio::fs::write(&checked_path, serde_json::to_vec(&next)?).await?;
+    write_file_atomic(&checked_path, &serde_json::to_vec(&next)?).await?;
     Ok(is_changed)
 }
 
@@ -255,7 +334,12 @@ fn env_port(name: &str, default: u16) -> anyhow::Result<u16> {
 }
 
 fn webtransport_config(port: u16) -> anyhow::Result<(ServerConfig, String)> {
-    let identity = Identity::self_signed(["localhost", "127.0.0.1", "::1"])?;
+    let now = OffsetDateTime::now_utc();
+    let identity = Identity::self_signed_builder()
+        .subject_alt_names(["localhost", "127.0.0.1", "::1"])
+        .not_before(now - WtDuration::hours(1))
+        .validity_days(13)
+        .build()?;
     let certificate_hash = identity.certificate_chain().as_slice()[0]
         .hash()
         .fmt(Sha256DigestFmt::BytesArray);
@@ -303,7 +387,8 @@ async fn download_sources(
     client: &reqwest::Client,
     digitransit_key: Option<&str>,
     sources: impl Iterator<Item = &'static Source>,
-) -> bool {
+    is_forced: bool,
+) -> Vec<&'static str> {
     let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
     let mut set = tokio::task::JoinSet::new();
     let parent = tracing::Span::current();
@@ -315,23 +400,24 @@ async fn download_sources(
         set.spawn(
             async move {
                 let Ok(_permit) = limit.acquire_owned().await else {
-                    return false;
+                    return None;
                 };
-                let (outcome, changed) = match download(&client, source, key.as_deref()).await {
-                    Ok(true) => {
-                        tracing::info!(source = source.id, "new timetable");
-                        ("updated", true)
-                    }
-                    Ok(false) => ("unchanged", false),
-                    Err(error) => {
-                        tracing::warn!(
-                            source = source.id,
-                            %error,
-                            "download failed, keeping old timetable"
-                        );
-                        ("error", false)
-                    }
-                };
+                let (outcome, changed) =
+                    match download(&client, source, key.as_deref(), is_forced).await {
+                        Ok(true) => {
+                            tracing::info!(source = source.id, "new timetable");
+                            ("updated", Some(source.id))
+                        }
+                        Ok(false) => ("unchanged", None),
+                        Err(error) => {
+                            tracing::warn!(
+                                source = source.id,
+                                %error,
+                                "download failed, keeping old timetable"
+                            );
+                            ("error", None)
+                        }
+                    };
                 METRICS.gtfs_downloads.add(
                     1,
                     &[
@@ -344,18 +430,19 @@ async fn download_sources(
             .instrument(span),
         );
     }
-    let mut is_changed = false;
+    let mut changed = Vec::new();
     while let Some(result) = set.join_next().await {
-        if matches!(result, Ok(true)) {
-            is_changed = true;
+        if let Ok(Some(id)) = result {
+            changed.push(id);
         }
     }
-    is_changed
+    changed
 }
 
 #[tracing::instrument(skip_all, fields(trigger))]
 async fn reload_network(
     network: &watch::Sender<Arc<Network>>,
+    feed_health: &FeedHealth,
     trigger: &'static str,
 ) -> anyhow::Result<()> {
     let span = tracing::Span::current();
@@ -369,6 +456,7 @@ async fn reload_network(
         ],
     );
     let loaded = Arc::new(result?);
+    feed_health.update_bounds(&loaded.city_bounds);
     network.send_replace(loaded);
     Ok(())
 }
@@ -397,7 +485,7 @@ async fn shutdown_signal() {
 }
 
 #[expect(deprecated, reason = "using ring to avoid aws-lc-rs native dependency")]
-fn install_crypto_provider() {
+pub(crate) fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -421,7 +509,7 @@ async fn main() -> anyhow::Result<()> {
 
     cleanup_stale_tmp_files().await;
     tracing::info!(sources = SOURCES.len(), "checking timetable sources");
-    download_sources(&client, digitransit_key.as_deref(), SOURCES.iter()).await;
+    download_sources(&client, digitransit_key.as_deref(), SOURCES.iter(), false).await;
     let loaded_result = tokio::task::spawn_blocking(load_network).await?;
     METRICS.gtfs_reloads.add(
         1,
@@ -431,46 +519,96 @@ async fn main() -> anyhow::Result<()> {
         ],
     );
     let loaded = loaded_result?;
+    let waltti_login = match (std::env::var("WALTTI_ID"), std::env::var("WALTTI_SECRET")) {
+        (Ok(id), Ok(secret)) if !id.is_empty() && !secret.is_empty() => {
+            Some(realtime::Login { id, secret })
+        }
+        _ => {
+            tracing::warn!("waltti: WALTTI_ID or WALTTI_SECRET missing, skipping Waltti feeds");
+            None
+        }
+    };
+    let mqtt_freshness = Arc::new(realtime::MqttFreshness::new(
+        feed_health::WALTTI_CITIES
+            .into_iter()
+            .chain(feed_health::MQTT_ONLY_CITIES),
+        Utc::now().timestamp(),
+    ));
+    let feed_health = Arc::new(FeedHealth::new(
+        &loaded.city_bounds,
+        mqtt_freshness.clone(),
+        waltti_login.is_some(),
+        Utc::now().timestamp(),
+    ));
     let (network_sender, network) = watch::channel(Arc::new(loaded));
     let (inputs, input_receiver) = mpsc::unbounded_channel();
     let (unmatched_sender, mut unmatched) = mpsc::unbounded_channel();
+    let ignored_digitransit_cities = ["digitraffic", "foli"];
 
     tokio::spawn(feeds::follow(
-        "hsl",
-        "mqtt.hsl.fi",
-        true,
-        &[
-            "/hfp/v2/journey/ongoing/vp/#",
-            "/hfp/v2/journey/ongoing/ars/#",
-            "/hfp/v2/journey/ongoing/dep/#",
-            "/hfp/v2/journey/ongoing/pas/#",
-        ],
-        feeds::DEFAULT_MAX_PACKET_SIZE,
+        feeds::MqttFeed {
+            name: "hsl",
+            host: "mqtt.hsl.fi",
+            use_tls: true,
+            topics: &[
+                "/hfp/v2/journey/ongoing/vp/#",
+                "/hfp/v2/journey/ongoing/ars/#",
+                "/hfp/v2/journey/ongoing/dep/#",
+                "/hfp/v2/journey/ongoing/pas/#",
+            ],
+            max_packet_size: feeds::DEFAULT_MAX_PACKET_SIZE,
+            health_city: "hsl",
+            health_kind: FeedKind::Vehicles,
+        },
         feeds::parse_hsl,
         inputs.clone(),
+        feed_health.clone(),
     ));
+    let digitransit_freshness = mqtt_freshness.clone();
     tokio::spawn(feeds::follow(
-        "digitransit",
-        "mqtt.digitransit.fi",
-        true,
-        &["/gtfsrt/vp/#"],
-        feeds::DEFAULT_MAX_PACKET_SIZE,
-        feeds::parse_digitransit,
+        feeds::MqttFeed {
+            name: "digitransit",
+            host: "mqtt.digitransit.fi",
+            use_tls: true,
+            topics: &["/gtfsrt/vp/#"],
+            max_packet_size: feeds::DEFAULT_MAX_PACKET_SIZE,
+            health_city: "digitransit",
+            health_kind: FeedKind::Vehicles,
+        },
+        move |topic, payload| {
+            let input = feeds::parse_digitransit(topic, payload, &ignored_digitransit_cities)?;
+            if let Input::Vehicle(vehicle) = &input {
+                digitransit_freshness.record(&vehicle.city, vehicle.time, Utc::now().timestamp());
+            }
+            Some(input)
+        },
         inputs.clone(),
+        feed_health.clone(),
+    ));
+    tokio::spawn(foli::poll(
+        client.clone(),
+        inputs.clone(),
+        feed_health.clone(),
     ));
     tokio::spawn(feeds::follow(
-        "hsl-trip-updates",
-        "pred.rt.hsl.fi",
-        true,
-        &["gtfsrt/v2/fi/hsl/tu"],
-        HSL_TU_MAX_PACKET_SIZE,
+        feeds::MqttFeed {
+            name: "hsl-trip-updates",
+            host: "pred.rt.hsl.fi",
+            use_tls: true,
+            topics: &["gtfsrt/v2/fi/hsl/tu"],
+            max_packet_size: HSL_TU_MAX_PACKET_SIZE,
+            health_city: "hsl",
+            health_kind: FeedKind::TripUpdates,
+        },
         realtime::parse_hsl_trip_updates,
         inputs.clone(),
+        feed_health.clone(),
     ));
     tokio::spawn(realtime::poll(
         realtime::Poll {
             city: "tampere",
             kind: "trip-updates",
+            health_kind: FeedKind::TripUpdates,
             url: "https://gtfsrt.blob.core.windows.net/tampere/tripupdate",
             every: Duration::from_secs(5),
             login: None,
@@ -478,12 +616,14 @@ async fn main() -> anyhow::Result<()> {
         },
         client.clone(),
         inputs.clone(),
+        feed_health.clone(),
     ));
     for &(city, url) in alerts::FEEDS {
         tokio::spawn(realtime::poll(
             realtime::Poll {
                 city,
                 kind: "alerts",
+                health_kind: FeedKind::Alerts,
                 url,
                 every: alerts::EVERY,
                 login: None,
@@ -491,52 +631,81 @@ async fn main() -> anyhow::Result<()> {
             },
             client.clone(),
             inputs.clone(),
+            feed_health.clone(),
         ));
     }
-    match (std::env::var("WALTTI_ID"), std::env::var("WALTTI_SECRET")) {
-        (Ok(id), Ok(secret)) if !id.is_empty() && !secret.is_empty() => {
-            let login = realtime::Login { id, secret };
-            for &(city, url) in alerts::WALTTI_FEEDS {
-                tokio::spawn(realtime::poll(
-                    realtime::Poll {
-                        city,
-                        kind: "alerts",
-                        url,
-                        every: alerts::EVERY,
-                        login: Some(login.clone()),
-                        to_input: alerts::to_input,
-                    },
-                    client.clone(),
-                    inputs.clone(),
-                ));
-            }
-            for &(city, url) in realtime::WALTTI_TRIP_UPDATES {
-                tokio::spawn(realtime::poll(
-                    realtime::Poll {
-                        city,
-                        kind: "trip-updates",
-                        url,
-                        every: Duration::from_secs(30),
-                        login: Some(login.clone()),
-                        to_input: realtime::trip_updates,
-                    },
-                    client.clone(),
-                    inputs.clone(),
-                ));
-            }
+    if let Some(login) = waltti_login {
+        for &(city, url) in alerts::WALTTI_FEEDS {
+            tokio::spawn(realtime::poll(
+                realtime::Poll {
+                    city,
+                    kind: "alerts",
+                    health_kind: FeedKind::Alerts,
+                    url,
+                    every: alerts::EVERY,
+                    login: Some(login.clone()),
+                    to_input: alerts::to_input,
+                },
+                client.clone(),
+                inputs.clone(),
+                feed_health.clone(),
+            ));
         }
-        _ => tracing::warn!("waltti: WALTTI_ID or WALTTI_SECRET missing, skipping Waltti feeds"),
+        for &(city, url) in realtime::WALTTI_TRIP_UPDATES {
+            tokio::spawn(realtime::poll(
+                realtime::Poll {
+                    city,
+                    kind: "trip-updates",
+                    health_kind: FeedKind::TripUpdates,
+                    url,
+                    every: realtime::WALTTI_TRIP_UPDATES_EVERY,
+                    login: Some(login.clone()),
+                    to_input: realtime::trip_updates,
+                },
+                client.clone(),
+                inputs.clone(),
+                feed_health.clone(),
+            ));
+        }
+        for &(city, url) in realtime::WALTTI_VEHICLE_POSITIONS {
+            tokio::spawn(realtime::poll_vehicles(
+                realtime::VehiclePoll {
+                    city,
+                    url,
+                    every: realtime::WALTTI_VEHICLE_POSITIONS_EVERY,
+                    login: Some(login.clone()),
+                },
+                mqtt_freshness.clone(),
+                client.clone(),
+                inputs.clone(),
+                feed_health.clone(),
+            ));
+        }
     }
-    tokio::spawn(trains::load_snapshot(client.clone(), inputs.clone()));
-    tokio::spawn(alerts::poll_train_notices(client.clone(), inputs.clone()));
+    let train_snapshot_trigger = Arc::new(Notify::new());
+    tokio::spawn(trains::run_snapshots(
+        client.clone(),
+        inputs.clone(),
+        train_snapshot_trigger.clone(),
+    ));
+    tokio::spawn(alerts::poll_train_notices(
+        client.clone(),
+        inputs.clone(),
+        feed_health.clone(),
+    ));
     tokio::spawn(feeds::follow(
-        "digitraffic-trains",
-        trains::MQTT_HOST,
-        false,
-        trains::MQTT_TOPICS,
-        trains::MAX_PACKET_SIZE,
+        feeds::MqttFeed {
+            name: "digitraffic-trains",
+            host: trains::MQTT_HOST,
+            use_tls: false,
+            topics: trains::MQTT_TOPICS,
+            max_packet_size: trains::MAX_PACKET_SIZE,
+            health_city: "digitraffic",
+            health_kind: FeedKind::Vehicles,
+        },
         trains::parse_mqtt,
         inputs.clone(),
+        feed_health.clone(),
     ));
     tokio::spawn(live::run(network.clone(), input_receiver, unmatched_sender));
 
@@ -545,9 +714,10 @@ async fn main() -> anyhow::Result<()> {
     let endpoint = Arc::new(Endpoint::server(config)?);
 
     let reload_endpoint = endpoint.clone();
-    let reload_inputs = inputs.clone();
+    let reload_health = feed_health.clone();
     tokio::spawn(async move {
         let mut target = next_reload_at();
+        let mut daily_retry_at: Option<tokio::time::Instant> = None;
         let mut checks = tokio::time::interval_at(
             tokio::time::Instant::now() + CHECK_INTERVAL,
             CHECK_INTERVAL,
@@ -566,27 +736,66 @@ async fn main() -> anyhow::Result<()> {
                     if let Err(error) = rotated {
                         tracing::error!(%error, "certificate rotation failed");
                     }
-                    download_sources(&client, digitransit_key.as_deref(), SOURCES.iter()).await;
-                    while let Err(error) = reload_network(&network_sender, "daily").await {
-                        tracing::error!(%error, retry_in = ?RELOAD_RETRY, "reload failed");
-                        tokio::time::sleep(RELOAD_RETRY).await;
+                    download_sources(&client, digitransit_key.as_deref(), SOURCES.iter(), true).await;
+                    match reload_network(&network_sender, &reload_health, "daily").await {
+                        Ok(()) => {
+                            daily_retry_at = None;
+                            train_snapshot_trigger.notify_one();
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, retry_in = ?RELOAD_RETRY, "daily reload failed");
+                            daily_retry_at = Some(tokio::time::Instant::now() + RELOAD_RETRY);
+                        }
                     }
-                    tokio::spawn(trains::load_snapshot(client.clone(), reload_inputs.clone()));
                     target = next_reload_at();
                 }
+                _ = async {
+                    if let Some(at) = daily_retry_at {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    match reload_network(&network_sender, &reload_health, "daily_retry").await {
+                        Ok(()) => {
+                            daily_retry_at = None;
+                            train_snapshot_trigger.notify_one();
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, retry_in = ?RELOAD_RETRY, "daily reload retry failed");
+                            daily_retry_at = Some(tokio::time::Instant::now() + RELOAD_RETRY);
+                        }
+                    }
+                }
                 _ = checks.tick() => {
-                    let is_changed =
-                        download_sources(&client, digitransit_key.as_deref(), SOURCES.iter()).await;
-                    if is_changed && let Err(error) = reload_network(&network_sender, "hourly").await {
-                        tracing::error!(%error, "reload failed");
+                    let changed =
+                        download_sources(&client, digitransit_key.as_deref(), SOURCES.iter(), false).await;
+                    if !changed.is_empty() {
+                        match reload_network(&network_sender, &reload_health, "hourly").await {
+                            Ok(()) => {
+                                daily_retry_at = None;
+                                if changed.contains(&"digitraffic") {
+                                    train_snapshot_trigger.notify_one();
+                                }
+                            }
+                            Err(error) => tracing::error!(%error, "reload failed"),
+                        }
                     }
                 }
                 Some(city) = unmatched.recv() => {
                     let sources = SOURCES.iter().filter(|source| source.id == city);
-                    let is_changed =
-                        download_sources(&client, digitransit_key.as_deref(), sources).await;
-                    if is_changed && let Err(error) = reload_network(&network_sender, "unmatched").await {
-                        tracing::error!(%error, "reload failed");
+                    let changed =
+                        download_sources(&client, digitransit_key.as_deref(), sources, false).await;
+                    if !changed.is_empty() {
+                        match reload_network(&network_sender, &reload_health, "unmatched").await {
+                            Ok(()) => {
+                                daily_retry_at = None;
+                                if changed.contains(&"digitraffic") {
+                                    train_snapshot_trigger.notify_one();
+                                }
+                            }
+                            Err(error) => tracing::error!(%error, "reload failed"),
+                        }
                     }
                 }
             }
@@ -595,6 +804,7 @@ async fn main() -> anyhow::Result<()> {
 
     let wt_network = network.clone();
     let wt_endpoint = endpoint.clone();
+    let wt_feeds = feed_health.clone();
     let client_limit = Arc::new(Semaphore::new(MAX_CLIENTS));
     tokio::spawn(async move {
         loop {
@@ -606,9 +816,10 @@ async fn main() -> anyhow::Result<()> {
             };
             let inputs = inputs.clone();
             let wt_network = wt_network.clone();
+            let feeds = wt_feeds.subscribe();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = serve_client(incoming, inputs, wt_network).await {
+                if let Err(error) = serve_client(incoming, inputs, wt_network, feeds).await {
                     tracing::info!(%error, "client disconnected");
                 }
             });

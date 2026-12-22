@@ -27,9 +27,9 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "File with secrets and environment variables (e.g. WALTTI_ID, WALTTI_SECRET, DIGITRANSIT_KEY, OTEL_EXPORTER_OTLP_HEADERS)";
+      description = "Absolute runtime path to a file with secrets and environment variables (e.g. /run/secrets/publictransit containing WALTTI_ID, WALTTI_SECRET, DIGITRANSIT_KEY, OTEL_EXPORTER_OTLP_HEADERS)";
     };
   };
 
